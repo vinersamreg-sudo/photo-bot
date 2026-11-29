@@ -1,0 +1,10 @@
+/opt/photo-bot/logs/ai-operations.jsonl {
+    daily
+    rotate 6
+    maxage 7
+    ifempty
+    missingok
+    compress
+    su photoapp photoapp
+    create 0600 photoapp photoapp
+}

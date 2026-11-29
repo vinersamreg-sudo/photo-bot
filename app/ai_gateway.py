@@ -1,8 +1,9 @@
-"""Private mTLS image boundary. The executable supports only a mock upstream."""
+"""Private mTLS image boundary; the live upstream requires explicit approval."""
 
 from __future__ import annotations
 
 import argparse
+import http.client
 import base64
 import hashlib
 import io
@@ -20,8 +21,10 @@ from urllib.error import HTTPError
 from urllib.parse import urlsplit
 from urllib.request import HTTPSHandler, HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
-from PIL import Image
+from PIL import Image, ImageOps
 
+from app.ai_diagnostics import (OBSERVED, Trace, attempt_number, fault, image_meta,
+                                status_code, upstream_fields)
 from app.domain import PolicyRejectedError, ProviderQuotaError, ProviderResult, ProviderTimeoutError, ProviderUnavailableError
 from app.image_provider import OpenAIImageProvider, _resolve_output_size
 
@@ -80,9 +83,11 @@ class Gateway:
         # Connection context manager does not close sqlite connections.
         return _Journal(self.journal)
 
-    def edit(self, raw: bytes) -> tuple[int, bytes]:
+    def edit(self, raw: bytes, attempt=None) -> tuple[int, bytes]:
+        trace = Trace(None, "hetzner_gateway")
         self.expire()
         if not 0 < len(raw) <= MAX_BODY:
+            trace.emit("validate", "invalid_request", attempt, http_status=413)
             return 413, _json({"error": "unavailable"})
         try:
             request = json.loads(raw)
@@ -91,9 +96,11 @@ class Gateway:
             operation = request["id"]
             if not isinstance(operation, str) or not re.fullmatch(r"[0-9]{10}-[0-9a-f]{32}", operation):
                 raise ValueError
+            trace = Trace(operation, "hetzner_gateway", started=trace.started)
             now = int(time.time())
             issued = int(operation[:10])
             if not now - OP_TTL <= issued <= now + 15:
+                trace.emit("validate", "gateway_error", attempt, http_status=409, detail="operation_expired")
                 return 409, _json({"error": "unavailable"})
             prompt = request["prompt"]
             if not isinstance(prompt, str) or not prompt.strip() or len(prompt.encode("utf-8")) > 32 * 1024:
@@ -103,25 +110,40 @@ class Gateway:
                 raise ValueError
             data = tuple(base64.b64decode(item, validate=True) for item in images)
             if any(not 0 < len(item) <= MAX_IMAGE for item in data):
+                trace.emit("validate", "invalid_request", attempt, http_status=413)
                 return 413, _json({"error": "unavailable"})
             for item in data:
                 with Image.open(io.BytesIO(item)) as image:
+                    if trace.path:
+                        trace.inputs.append({"bytes": len(item), "format": image.format
+                            if image.format in {"JPEG", "PNG", "WEBP"} else "other",
+                            "width": image.width, "height": image.height})
                     if image.format not in {"JPEG", "PNG", "WEBP"} or image.width * image.height > 32_000_000:
                         raise ValueError
                     image.verify()
-        except (ValueError, TypeError, OSError, RecursionError, Image.DecompressionBombError):
+        except (ValueError, TypeError, OSError, RecursionError, Image.DecompressionBombError) as exc:
+            trace.emit("validate", "invalid_request", attempt, http_status=400, exception_class=type(exc).__name__)
             return 400, _json({"error": "unavailable"})
         digest = hashlib.sha256(raw).digest()
         if self.last is not None and self.last[0] == operation and self.last[1] == digest:
+            trace.emit("idempotency", "replayed", attempt, http_status=self.last[2][0])
             return self.last[2]
         with self._db() as conn:
             conn.execute("DELETE FROM attempted WHERE expires<?", (now,))
             inserted = conn.execute("INSERT OR IGNORE INTO attempted VALUES(?,?)", (operation, issued + OP_TTL)).rowcount
         if not inserted:
+            trace.emit("idempotency", "gateway_error", attempt, http_status=409, detail="duplicate_blocked")
             return 409, _json({"error": "unavailable"})
         self.last = None
+        upstream = {}
+        token = OBSERVED.set(upstream if trace.path else None)
+        sent = time.monotonic()
+        produced = False
         try:
             result = self.provider.edit_bytes(data, prompt)
+            produced = True
+            upstream.update({k: v for k, v in upstream_fields(status=result.http_status,
+                            request_id=result.request_id, usage=dict(result.usage)).items() if v is not None and v != {}})
             if not 0 < len(result.image_bytes) <= MAX_IMAGE:
                 raise ValueError
             reply = 200, _json({
@@ -129,9 +151,19 @@ class Gateway:
                 "usage": _usage(dict(result.usage)), "retries": result.retries,
                 "http_status": result.http_status, "duration_ms": result.provider_duration_ms,
             })
+            trace.emit("openai_result", "success", attempt, sent, **upstream)
         except Exception as exc:
             error = next((key for key, cls in FAILURES.items() if isinstance(exc, cls)), "unavailable")
+            failure = fault(exc, "hetzner_openai",
+                            phase="response" if produced or upstream.get("http_status") == 200 else None)
+            category = failure.pop("category")
+            if category == "gateway_error" and isinstance(exc, RuntimeError) and str(exc) == "Provider returned no image bytes":
+                category = "invalid_or_lost_response"
+            trace.emit("openai_result", category, attempt, sent,
+                       **(upstream | {k: v for k, v in failure.items() if v is not None and v != {}}))
             reply = 422, _json({"error": error})
+        finally:
+            OBSERVED.reset(token)
         self.last = operation, digest, reply, time.monotonic() + 90
         return reply
 
@@ -171,22 +203,43 @@ def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key:
             self.wfile.write(data)
 
         def do_POST(self):
+            trace = Trace(self.headers.get("X-Ravuna-Operation"), "hetzner_gateway")
+            attempt = attempt_number(self.headers.get("X-Ravuna-Attempt"))
+            def respond(status, body, category):
+                trace.emit("http_reply", category, attempt, http_status=status)
+                try:
+                    return self.reply(status, body)
+                except OSError as exc:
+                    trace.emit("send_reply", "invalid_or_lost_response", attempt, http_status=status,
+                               exception_class=type(exc).__name__)
+                    raise
             if CLIENT_NAME not in self.connection.getpeercert().get("subjectAltName", ()):
-                return self.reply(403, b"{}")
+                return respond(403, b"{}", "tls_mtls")
             if self.path != PATH:
-                return self.reply(404, b"{}")
+                return respond(404, b"{}", "invalid_request")
             lengths = self.headers.get_all("Content-Length", [])
             if (self.headers.get("Transfer-Encoding") or len(lengths) != 1 or
                     not re.fullmatch(r"[0-9]{1,9}", lengths[0]) or
                     self.headers.get_content_type() != "application/json"):
-                return self.reply(400, b"{}")
+                return respond(400, b"{}", "invalid_request")
             length = int(lengths[0])
             if not 0 < length <= MAX_BODY:
-                return self.reply(413, b"{}")
-            raw = self.rfile.read(length)
+                return respond(413, b"{}", "invalid_request")
+            try:
+                raw = self.rfile.read(length)
+            except OSError as exc:
+                info = fault(exc, "vdsina_hetzner", phase="response")
+                category = info.pop("category")
+                trace.emit("read_request", category, attempt, **info)
+                raise
             if len(raw) != length:
-                return self.reply(400, b"{}")
-            return self.reply(*gateway.edit(raw))
+                return respond(400, b"{}", "invalid_or_lost_response")
+            try:
+                status, body = gateway.edit(raw, attempt)
+            except Exception as exc:
+                trace.emit("gateway", "gateway_error", attempt, exception_class=type(exc).__name__)
+                raise
+            return respond(status, body, "sent")
 
     class Server(HTTPServer):
         def service_actions(self):
@@ -194,10 +247,14 @@ def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key:
 
         def get_request(self):
             conn, peer = super().get_request()
+            trace = Trace(None, "hetzner_gateway")
             try:
                 conn.settimeout(5)
                 return tls.wrap_socket(conn, server_side=True), peer
-            except OSError:
+            except OSError as exc:
+                info = fault(exc, "vdsina_hetzner")
+                category = info.pop("category")
+                trace.emit("tls_handshake", category, **info)
                 conn.close()
                 raise
 
@@ -240,25 +297,36 @@ class RemoteImageProvider:
         return self.edit_many((source_path,), prompt)
 
     def edit_many(self, source_paths: tuple[Path, ...], prompt: str) -> ProviderResult:
+        trace = Trace(f"{int(time.time())}-{uuid.uuid4().hex}", "vdsina_hetzner")
         if not 1 <= len(source_paths) <= 2:
+            trace.emit("prepare_input", "invalid_request")
             raise ValueError("AI gateway accepts one or two images")
         images = []
         for path in source_paths:
             with path.open("rb") as handle:
                 data = handle.read(MAX_IMAGE + 1)
+            if trace.path:
+                trace.inputs.append(image_meta(data))
             if len(data) > MAX_IMAGE:
+                trace.emit("prepare_input", "invalid_request", detail="input_too_large")
                 raise ProviderUnavailableError("AI gateway input too large")
             images.append(base64.b64encode(data).decode("ascii"))
+        # Keep the original operation issuance time after input preparation.
+        trace.operation = f"{int(time.time())}-{trace.operation.split('-', 1)[1]}"
         request = Request(self.url, data=_json({
-            "id": f"{int(time.time())}-{uuid.uuid4().hex}", "images": images, "prompt": prompt,
-        }), headers={"Content-Type": "application/json"})
+            "id": trace.operation, "images": images, "prompt": prompt,
+        }), headers={"Content-Type": "application/json", "X-Ravuna-Operation": trace.operation})
         deadline = time.monotonic() + self.timeout
         for attempt in range(2):
+            attempt_started = time.monotonic()
+            request.add_header("X-Ravuna-Attempt", str(attempt + 1))
+            gateway_status = None
             try:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise TimeoutError
                 with self.opener.open(request, timeout=remaining) as response:
+                    gateway_status = status_code(getattr(response, "status", None))
                     raw = response.read(MAX_BODY + 1)
                 if len(raw) > MAX_BODY:
                     raise ValueError
@@ -266,50 +334,103 @@ class RemoteImageProvider:
                 result = base64.b64decode(value["image"], validate=True)
                 if not 0 < len(result) <= MAX_IMAGE:
                     raise ValueError
-                return ProviderResult(
+                completed = ProviderResult(
                     image_bytes=result, usage=_usage(value.get("usage")),
                     retries=int(value.get("retries", 0)),
                     provider_name=self.name, provider_model=self.model, image_model=self.model,
                     http_status=value.get("http_status"), provider_duration_ms=value.get("duration_ms"),
                 )
+                trace.emit("gateway_result", "success", attempt + 1, attempt_started,
+                           gateway_http_status=gateway_status,
+                           **upstream_fields(status=value.get("http_status"), usage=value.get("usage")))
+                return completed
             except HTTPError as exc:
                 with exc:
                     try:
                         code = json.loads(exc.read(1024)).get("error") if exc.code == 422 else None
                     except (ValueError, AttributeError):
                         code = None
+                category = {"policy": "policy", "quota": "upstream_quota", "timeout": "timeout",
+                            "unavailable": "gateway_or_upstream_error"}.get(code if isinstance(code, str) else None)
+                if category is None:
+                    category = ("tls_mtls" if exc.code == 403 else "http_429" if exc.code == 429 else
+                                "http_5xx" if exc.code >= 500 else "invalid_request"
+                                if exc.code in {400, 404, 413, 415} else "gateway_error")
+                trace.emit("gateway_result", category, attempt + 1, attempt_started,
+                           gateway_http_status=exc.code, exception_class=type(exc).__name__)
                 raise FAILURES.get(code if isinstance(code, str) else "", ProviderUnavailableError)("AI gateway request rejected") from None
-            except (OSError, TimeoutError):
+            except (OSError, TimeoutError) as exc:
                 # Reuse the identical operation and body. Server-side receipts
                 # prevent re-execution even if the first response was lost.
-                if attempt == 0 and time.monotonic() < deadline:
+                retrying = attempt == 0 and time.monotonic() < deadline
+                info = fault(exc, "vdsina_hetzner", received=gateway_status is not None)
+                category = info.pop("category")
+                trace.emit("gateway_exchange", category, attempt + 1, attempt_started,
+                           gateway_http_status=gateway_status, retrying=retrying, **info)
+                if retrying:
                     continue
                 raise ProviderTimeoutError("AI gateway outcome unavailable") from None
-            except (ValueError, KeyError, TypeError, AttributeError):
+            except (ValueError, KeyError, TypeError, AttributeError) as exc:
+                trace.emit("decode_response", "invalid_or_lost_response", attempt + 1, attempt_started,
+                           gateway_http_status=gateway_status, exception_class=type(exc).__name__)
                 raise ProviderUnavailableError("Invalid AI gateway response") from None
+            except http.client.HTTPException as exc:
+                trace.emit("read_response", "invalid_or_lost_response", attempt + 1, attempt_started,
+                           gateway_http_status=gateway_status, exception_class=type(exc).__name__)
+                raise
         raise AssertionError("unreachable")
 
 
 def mock_openai():
     """Synthetic PNG fixture through the real OpenAIImageProvider interface."""
-    image = io.BytesIO()
-    Image.new("RGB", (32, 32), (35, 89, 153)).save(image, "PNG")
-    b64 = base64.b64encode(image.getvalue()).decode("ascii")
-    return SimpleNamespace(images=SimpleNamespace(
-        edit=lambda **_kwargs: SimpleNamespace(data=[SimpleNamespace(b64_json=b64)])
-    ))
+    def edit(**params):
+        if params.get("prompt") == "ravuna-synthetic-timeout-v1":
+            time.sleep(0.8)
+        if params.get("prompt") == "ravuna-synthetic-error-v1":
+            raise ProviderUnavailableError("Synthetic failure")
+        source = params["image"]
+        if isinstance(source, (list, tuple)):
+            source = source[0]
+        with Image.open(source) as input_image:
+            data = io.BytesIO()
+            ImageOps.invert(input_image.convert("RGB").resize((32, 32))).save(data, "PNG")
+        encoded = base64.b64encode(data.getvalue()).decode("ascii")
+        return SimpleNamespace(data=[SimpleNamespace(b64_json=encoded)])
+
+    return SimpleNamespace(images=SimpleNamespace(edit=edit))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mock", action="store_true", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--mock", action="store_true")
+    mode.add_argument("--openai-env", type=Path)
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9443)
     parser.add_argument("--state", type=Path, required=True)
     for option in ("ca", "cert", "key", "model"):
         parser.add_argument(f"--{option}", required=True)
     args = parser.parse_args()
-    provider = OpenAIImageProvider(mock_openai(), args.model, quality="medium")
+    if args.mock:
+        provider = OpenAIImageProvider(mock_openai(), args.model, quality="medium")
+    else:
+        from dotenv import dotenv_values
+        from app.config import load_settings
+        from app.openai_client import create_openai_client
+
+        params = dotenv_values(args.openai_env, interpolate=False)
+        cfg = load_settings(environ={k: v for k, v in params.items() if v is not None})
+        if (not cfg.ai_gateway_production_approved or cfg.app_env != "production"
+                or not cfg.openai_image_requests_enabled or cfg.image_provider != "openai"
+                or cfg.openai_responses_image_enabled or cfg.openai_image_model != args.model
+                or cfg.openai_balance_usd is not None
+                and cfg.openai_balance_usd <= cfg.openai_balance_critical_usd):
+            parser.error("The live image upstream is not authorized or is budget-blocked")
+        provider = OpenAIImageProvider(
+            create_openai_client(cfg), cfg.openai_image_model, quality=cfg.image_edit_quality,
+            size=cfg.image_edit_size, input_fidelity=cfg.image_edit_input_fidelity,
+            output_format=cfg.image_edit_output_format,
+        )
     with serve(Gateway(args.state, provider), args.bind, args.port, ca=args.ca, cert=args.cert, key=args.key) as server:
         server.serve_forever()
 

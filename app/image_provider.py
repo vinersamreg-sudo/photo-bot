@@ -29,6 +29,7 @@ from app.domain import (
     ProviderTimeoutError,
     ProviderUnavailableError,
 )
+from app.ai_diagnostics import OBSERVED, note_upstream
 
 
 class ImageProvider(Protocol):
@@ -144,6 +145,12 @@ class OpenAIImageProvider:
             raw_api = getattr(self.client.images, "with_raw_response", None)
             if raw_api is not None:
                 raw_response = raw_api.edit(**request)
+                if OBSERVED.get() is not None:
+                    try:
+                        note_upstream(status=raw_response.status_code,
+                                      request_id=raw_response.headers.get("x-request-id"))
+                    except Exception:
+                        pass
                 response = raw_response.parse()
                 retries = int(getattr(raw_response, "retries_taken", 0) or 0)
                 http_status = getattr(raw_response, "status_code", None)
@@ -155,10 +162,14 @@ class OpenAIImageProvider:
         except APIConnectionError as exc:
             raise ProviderUnavailableError("Image provider network failure") from exc
         except RateLimitError as exc:
+            if OBSERVED.get() is not None:
+                note_upstream(code=_provider_error_code(exc))
             if _provider_error_code(exc) == "insufficient_quota":
                 raise ProviderQuotaError("Image provider quota is unavailable") from exc
             raise ProviderUnavailableError("Image provider rate limit") from exc
         except BadRequestError as exc:
+            if OBSERVED.get() is not None:
+                note_upstream(code=_provider_error_code(exc))
             if _provider_error_code(exc) in {
                 "moderation_blocked", "content_policy_violation",
             }:
@@ -176,6 +187,7 @@ class OpenAIImageProvider:
             usage = usage_object
         else:
             usage = {}
+        note_upstream(status=http_status, request_id=getattr(response, "_request_id", None), usage=usage)
         try:
             image_bytes = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError, TypeError) as exc:
