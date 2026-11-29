@@ -110,7 +110,9 @@ class RuAiGatewayTests(TestCase):
         wrong = replace(settings, ai_gateway_cert=str(self.root / "wrong.pem"), ai_gateway_key=str(self.root / "wrong.key"))
         with self.assertRaises(ProviderUnavailableError):
             RemoteImageProvider(wrong).edit(source, "Пример")
-        with self.assertRaises(URLError):
+        # TLS 1.3 may reject the missing certificate after connect, while
+        # urllib is reading the response, without wrapping the SSL exception.
+        with self.assertRaises((URLError, ssl.SSLError)):
             urlopen(Request(settings.ai_gateway_url + "/v1/edit", data=self.request()), timeout=2,
                     context=ssl.create_default_context(cafile=settings.ai_gateway_ca))
         self.assertEqual(self.mock.images.edit.call_count, 1)
