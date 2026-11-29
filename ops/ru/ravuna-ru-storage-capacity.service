@@ -1,0 +1,24 @@
+[Unit]
+Description=Read-only warning for Ravuna backup storage use
+After=network-online.target
+Wants=network-online.target
+OnFailure=ravuna-ru-alert@%n.service
+ConditionPathExists=/etc/ravuna/production-cutover-complete
+
+[Service]
+Type=oneshot
+User=photoapp
+Group=photoapp
+WorkingDirectory=/opt/photo-bot
+EnvironmentFile=/etc/ravuna/ru-recovery.env
+Environment=AWS_CONFIG_FILE=/dev/null AWS_PAGER= AWS_EC2_METADATA_DISABLED=true
+LoadCredential=s3.credentials:/etc/ravuna/credentials/s3-reader.credentials
+StateDirectory=ravuna-ru-recovery
+StateDirectoryMode=0700
+ExecStart=/usr/bin/env AWS_SHARED_CREDENTIALS_FILE=${CREDENTIALS_DIRECTORY}/s3.credentials /opt/photo-bot/venv/bin/python -m app.ru_recovery capacity --root /opt/photo-bot --scratch /var/lib/ravuna-ru-recovery --endpoint ${RU_S3_ENDPOINT} --bucket ${RU_S3_BUCKET} --region ${RU_S3_REGION}
+TimeoutStartSec=90s
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

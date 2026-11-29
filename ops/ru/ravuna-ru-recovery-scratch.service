@@ -1,0 +1,14 @@
+[Unit]
+Description=Isolated encrypted work area for Ravuna recovery
+ConditionPathExists=/etc/ravuna/production-cutover-complete
+Before=ravuna-ru-recovery.service ravuna-ru-recovery-watchdog.service
+
+[Service]
+Type=exec
+LoadCredentialEncrypted=scratch.pass:/etc/ravuna/credentials/scratch.pass.cred
+ExecStart=/usr/bin/gocryptfs -fg -quiet -allow_other -passfile ${CREDENTIALS_DIRECTORY}/scratch.pass /var/lib/ravuna-ru-recovery.cipher /var/lib/ravuna-ru-recovery
+ExecStartPost=/bin/sh -c 'for n in 1 2 3 4 5 6 7 8 9 10; do if /usr/bin/mountpoint -q /var/lib/ravuna-ru-recovery; then chown photoapp:photoapp /var/lib/ravuna-ru-recovery && chmod 0700 /var/lib/ravuna-ru-recovery; exit $$?; fi; sleep 1; done; exit 1'
+ExecStop=/usr/bin/umount /var/lib/ravuna-ru-recovery
+TimeoutStartSec=15s
+UMask=0077
+LimitCORE=0

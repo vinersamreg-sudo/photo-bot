@@ -1,5 +1,9 @@
+import contextlib
+import io
+import json
 import shutil
 import sqlite3
+import subprocess
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,7 +17,7 @@ from app.commerce import SMALL_PACKAGE, MEDIUM_PACKAGE, LARGE_PACKAGE
 from app.database import Database
 from app.max_transport import MaxTransportError, SingleInstanceLock
 from app.payments import build_payment_service
-from app.ru_recovery import READBACK, S3, _restore, _scheduled_day, export_migration, promote, watchdog
+from app.ru_recovery import READBACK, S3, S3RequestError, _restore, _scheduled_day, _reduced_redundancy_allowed, export_migration, promote, watchdog
 
 
 class MemoryStore:
@@ -47,6 +51,17 @@ class MemoryStore:
 
 
 class RuRecoveryTests(TestCase):
+    def test_reduced_redundancy_requires_explicit_approval(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertFalse(_reduced_redundancy_allowed())
+        for value in ("false", "true", "TRUE", "1", "", "yes"):
+            with self.subTest(value=value), patch.dict("os.environ", {"RAVUNA_RU_ALLOW_REDUCED_REDUNDANCY": value}):
+                if value in {"true", "false"}:
+                    self.assertEqual(_reduced_redundancy_allowed(), value == "true")
+                else:
+                    with self.assertRaises(BackupError):
+                        _reduced_redundancy_allowed()
+
     def test_offsite_verify_failures_and_manual_run_preserve_good_points(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
@@ -98,6 +113,56 @@ class RuRecoveryTests(TestCase):
             self.assertIsNone(_scheduled_day(start))
         with patch("app.ru_recovery.subprocess.run", return_value=SimpleNamespace(stdout=f"t {trigger}")):
             self.assertEqual(_scheduled_day(start), "2026-11-12")
+            self.assertIsNone(_scheduled_day(start.replace(hour=9)))
+
+    def test_real_timer_catchup_credits_today_but_never_a_manual_or_stale_trigger(self):
+        start = datetime(2026, 11, 23, 7, 30, tzinfo=timezone.utc)
+        stamp = int(start.timestamp()*1_000_000)
+        for unit, us, expected in [
+            ("ravuna-ru-recovery.timer", stamp-1000, "2026-11-23"),
+            ("other.timer", stamp, None), ("ravuna-ru-recovery.timer", stamp-180_000_000, None),
+            ("ravuna-ru-recovery.timer", stamp+5_000_000, None), ("",stamp,None)]:
+            with patch.dict("os.environ",{"TRIGGER_UNIT":unit,"TRIGGER_TIMER_REALTIME_USEC":str(us)}):
+                self.assertEqual(_scheduled_day(start),expected)
+
+    def test_s3_http_failure_logs_only_sanitized_status(self):
+        store = S3("https://storage.example.test", "synthetic-bucket", "test")
+        result = SimpleNamespace(returncode=254,
+                                 stderr=b"An error occurred (502) when calling PutObject: sensitive synthetic marker")
+        log = io.StringIO()
+        with (patch("app.ru_recovery.subprocess.run", return_value=result),
+              contextlib.redirect_stdout(log), self.assertRaises(S3RequestError)):
+            store._run("s3api", "put-object")
+        details = json.loads(log.getvalue())
+        self.assertGreaterEqual(details.pop("elapsed_seconds"), 0)
+        self.assertEqual(details, {"s3_operation": "put-object", "http_status": 502,
+                                   "failure_class": "upstream_5xx", "cli_exit": 254,
+                                   "transport_signature": None})
+
+    def test_s3_transport_break_is_reported_without_raw_stderr(self):
+        store = S3("https://storage.example.test", "synthetic-bucket", "test")
+        result = SimpleNamespace(returncode=255, stderr=b"Connection aborted: remote end closed connection "
+                                 b"without response; synthetic private marker")
+        log = io.StringIO()
+        with (patch("app.ru_recovery.subprocess.run", return_value=result),
+              contextlib.redirect_stdout(log), self.assertRaises(S3RequestError)):
+            store._run("s3api", "put-object")
+        details = json.loads(log.getvalue())
+        self.assertIsNone(details["http_status"])
+        self.assertEqual(details["transport_signature"], "remote_disconnected")
+        self.assertNotIn("synthetic private marker", log.getvalue())
+
+    def test_s3_subprocess_deadline_is_distinct_from_http_timeout(self):
+        store = S3("https://storage.example.test", "synthetic-bucket", "test")
+        log = io.StringIO()
+        timeout = subprocess.TimeoutExpired(["synthetic private argument"], 15)
+        with (patch("app.ru_recovery.subprocess.run", side_effect=timeout),
+              contextlib.redirect_stdout(log), self.assertRaises(S3RequestError) as failure):
+            store._run("s3api", "put-object", timeout=15)
+        self.assertEqual(failure.exception.reason, "process_timeout")
+        details = json.loads(log.getvalue())
+        self.assertEqual(details["timeout_seconds"], 15)
+        self.assertNotIn("synthetic private argument", log.getvalue())
 
     def test_s3_requires_abort_rule_and_rejects_expiring_verified_slots(self):
         store = S3("https://storage.example.test", "synthetic-bucket", "test")

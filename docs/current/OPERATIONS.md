@@ -253,7 +253,79 @@ Operational reports and payment reconciliation open the existing SQLite file in
 
 ## Backup and recovery proof
 
-The scheduled backup creates the legacy encrypted SQLite artifact and a separate
+**VDSina / REG.Облако (production).** The dedicated daily systemd timer uses
+`quota-20gb` with two steady-state full recovery points. It leaves both in S3
+while uploading the next archive. Only after a Reader download, SHA-256,
+full restore, and independent confirmation of the new catalog can the
+single rotator remove the recorded oldest archive. A failed upload or restore
+cannot trigger early deletion. An interrupted cleanup resumes from the journal;
+do not manually remove objects or switch back to a delete-first policy.
+The primary slot is 03:00 Europe/Samara, the catch-up slot 04:30, and the
+freshness watchdog runs at 06:05. A successfully covered day is not backed up
+a second time by the catch-up. Capacity alarms use a conservative decimal 20 GB ceiling.
+
+Timer provenance checks the expected triggering unit and fresh evidence from
+the timer itself. On systemd 255 the trigger timestamp in the service environment
+can remain bound to the first activation. When that timestamp is old,
+`app.ru_recovery` checks the actual timer's D-Bus `LastTriggerUSec` with the same
+two-minute bound. Future timestamps, other triggers and genuinely stale timer
+evidence still fail closed; no wall-clock-only scheduled backup is credited.
+
+The 06:05 watchdog keeps the daily independent download and SHA-256 check of
+both published points. Size and inventory alone would miss equal-length
+corruption; a weekly check could miss an entire generation of rotated points.
+Only a failed ranged GET is retried, at most once for transient connection or
+timeout errors. No repeat of successful ranges, full download, publication,
+delete, restore, or nightly job is triggered by the retry. Invalid bytes,
+permission failures and capacity errors are not retried.
+
+MAX distinguishes stale points, unavailable S3, incomplete watchdog readback,
+archive integrity, missing objects and insufficient capacity. Alert receipts
+show snapshot time, actual end of independent restore (when backed by a
+matching local digest-bound receipt), and the S3 catalog verification time
+separately. Old points lacking a precise completion receipt retain their S3
+verification time; unknown times are not inferred. Per-command receipts are
+private; only a recent failed receipt drives the category. No raw exception,
+credentials or personal data are sent. The recovery systemd units and drop-ins
+in `ops/ru` are the approved reference for releases; keep the Reader/rotator
+credential files, encrypted scratch and the no-early-delete drop-in intact.
+Do not deploy backup tools from an older commit or reinstall the legacy timers.
+See [27 November incident evidence](../archive/BACKUP_INCIDENT_2026-11-27.md).
+
+### Historical recovery proof (27 November 2026)
+
+Two current full points are published and independently restore-verified:
+
+| Snapshot, Europe/Samara | Encrypted archive bytes | Full S3 restore verified |
+| --- | ---: | --- |
+| 2026-11-27 11:31:33 | 4,763,899,024 | 2026-11-27 11:57:56 |
+| 2026-11-27 12:34:12 | 4,771,548,992 | 2026-11-27 13:02:21 |
+
+Local and S3 restorations passed ciphertext SHA-256, SQLite, foreign keys,
+manifest/media and gallery-reference checks. Payments remained WARNING and
+were not modified. The original independent watchdog completed at 13:18
+Samara with PASS after full readback of both points. Capacity also passed:
+9,535,470,707 bytes used / 20,000,000,000; 51 journal entries, two points,
+no pending/retiring state and zero multipart uploads. The failed 26/27 morning
+slots did not produce snapshots; current protection was restored on 27 November.
+
+Progress receipts are serialized and persisted only on phase transitions;
+upload workers do not write status. Malformed diagnostic metadata degrades to
+unknown fields without suppressing the critical alert. Native recovery,
+freshness and capacity timers stay enabled; next primary slot is 28 November
+03:00 Samara, catch-up 04:30, watchdog 06:05.
+
+The two obsolete GitHub workflows backup.yml and backup-watchdog.yml are now
+disabled_manually; their schedules no longer execute. All other workflow states
+and global GitHub notifications were preserved. GitHub retains two encrypted
+production backup artifacts (7,817,391,780 bytes, expiry 11/12 February 2027).
+Hetzner retains 72 backup files (12,690,371,648 bytes), including 53 SQLite files
+without encryption. No foreign archive was deleted or had retention changed;
+a Hetzner automatic expiry was not confirmed. Other deployment/migration
+snapshots and jobs were left intact. See the linked incident record for causes,
+exact four-run durations, regression correction and detailed evidence.
+
+The legacy GitHub backup creates the encrypted SQLite artifact and a separate
 encrypted recovery bundle containing the application SQLite and private storage
 declared in its manifest (v1: database and `users`). Do not assume components not
 listed in the manifest, including the independent Content Studio storage, are
@@ -311,7 +383,7 @@ stderr, passphrases, command lines or private filenames. A killed subprocess is
 not evidence of OOM without independent host evidence. Do not rerun a production
 backup or prune existing artifacts without authorization.
 
-### German VPS: two-point recovery automation (release candidate)
+### Legacy Hetzner/GitHub two-point recovery automation
 
 `pixora-*.sqlite3.enc` keeps its existing `BACKUP_RETENTION_DAYS` age-based
 policy (`prune_sqlite_by_age`). Recovery artifacts never enter that policy.

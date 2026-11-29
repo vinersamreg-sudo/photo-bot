@@ -1,8 +1,10 @@
 [Unit]
 Description=Ravuna RU verified point freshness and readback watchdog
-After=network-online.target
+After=network-online.target ravuna-ru-recovery-scratch.service
 Wants=network-online.target
+Requires=ravuna-ru-recovery-scratch.service
 OnFailure=ravuna-ru-alert@%n.service
+ConditionPathExists=/etc/ravuna/production-cutover-complete
 
 [Service]
 Type=oneshot

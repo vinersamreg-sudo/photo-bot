@@ -1,0 +1,10 @@
+[Unit]
+Description=Deliberate synthetic Ravuna backup failure alert, manual only
+OnFailure=ravuna-ru-alert@%n.service
+
+[Service]
+Type=oneshot
+User=photoapp
+Group=photoapp
+ExecStart=/usr/bin/false
+UMask=0077
