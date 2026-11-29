@@ -1,0 +1,23 @@
+[Unit]
+Description=Direct Gmail delivery for the private Ravuna alert outbox
+Wants=network-online.target
+After=network-online.target
+ConditionPathExists=/etc/ravuna/credentials/gmail-alert.cred
+ConditionPathExists=/etc/ravuna/gmail-alerts-primary
+
+[Service]
+Type=oneshot
+User=photoapp
+Group=photoapp
+WorkingDirectory=/opt/photo-bot
+LoadCredentialEncrypted=gmail.json:/etc/ravuna/credentials/gmail-alert.cred
+StateDirectory=ravuna-ru-gmail
+StateDirectoryMode=0700
+ExecStart=/opt/photo-bot/venv/bin/python -m app.ru_alert_gmail --credential ${CREDENTIALS_DIRECTORY}/gmail.json --journal /var/lib/ravuna-ru-gmail/delivery.sqlite3
+TimeoutStartSec=3min
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+LimitCORE=0

@@ -1,0 +1,18 @@
+[Unit]
+Description=Send generic alert for Ravuna RU unit failure
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=photoapp
+Group=photoapp
+WorkingDirectory=/opt/photo-bot
+StateDirectory=ravuna-ru-alerts
+StateDirectoryMode=0700
+ExecStart=/opt/photo-bot/venv/bin/python -m app.ru_monitor alert --unit %i
+SuccessExitStatus=2
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true

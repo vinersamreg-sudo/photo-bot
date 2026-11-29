@@ -1,0 +1,9 @@
+[Unit]
+Description=Check recovery storage usage twice daily
+
+[Timer]
+OnCalendar=*-*-* 07,19:15:00 Europe/Samara
+Persistent=true
+
+[Install]
+WantedBy=timers.target

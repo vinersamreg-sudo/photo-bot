@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the private Ravuna alert outbox once a minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+Persistent=true
+
+[Install]
+WantedBy=timers.target
