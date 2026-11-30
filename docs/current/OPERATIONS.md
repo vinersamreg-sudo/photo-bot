@@ -347,12 +347,14 @@ freshness and capacity timers stay enabled; next primary slot is 28 November
 
 The two obsolete GitHub workflows backup.yml and backup-watchdog.yml are now
 disabled_manually; their schedules no longer execute. All other workflow states
-and global GitHub notifications were preserved. GitHub retains two encrypted
-production backup artifacts (7,817,391,780 bytes, expiry 11/12 February 2027).
-Hetzner retains 72 backup files (12,690,371,648 bytes), including 53 SQLite files
-without encryption. No foreign archive was deleted or had retention changed;
-a Hetzner automatic expiry was not confirmed. Other deployment/migration
-snapshots and jobs were left intact. See the linked incident record for causes,
+and global GitHub notifications were preserved. GitHub retained two encrypted
+production backup artifacts as of the 27 November incident. On 30 November
+both were removed via the GitHub API and verified absent. The owner journal
+now reads only VDSina; the old Hetzner main DB and user-media tree contents
+were removed. Unreconciled historical carriers remain on hold. See the
+[30 November cleanup record](../archive/FOREIGN_COPIES_CLEANUP_2026-11-30.md)
+for the deletion receipt, exceptions, and cloud inventory limits.
+See the linked incident record for causes,
 exact four-run durations, regression correction and detailed evidence.
 
 The legacy GitHub backup creates the encrypted SQLite artifact and a separate
@@ -646,12 +648,16 @@ invokes the production image provider or an AI video API.
 
 ## Read-only admin journal
 
-The optional `ravuna-admin-journal.service` is independent from the MAX bot. It
+The optional `ravuna-admin-journal.service` runs on VDSina, independent of MAX. It
 binds only `127.0.0.1:8092`, reads the existing SQLite/private media in place and
 has no nginx route. Install and start it only after its exact release SHA has
-passed canonical CI:
+passed canonical CI. First verify this is the Russian production host with
+the intended local DB and that no proxy/webhook uses the port. Provision the
+root-owned marker **only on VDSina**; never create it on Hetzner:
 
 ```bash
+sudo install -d -o root -g root -m 0755 /etc/ravuna/roles
+sudo touch /etc/ravuna/roles/admin-journal-vdsina
 sudo install -o root -g root -m 0644 ops/ravuna-admin-journal.service \
   /etc/systemd/system/ravuna-admin-journal.service
 sudo systemctl daemon-reload
@@ -662,12 +668,16 @@ Open it from an operator workstation through a bounded SSH tunnel, never by
 opening a firewall or adding an nginx location:
 
 ```bash
-ssh -N -L 8092:127.0.0.1:8092 photoapp@<production-host>
+ssh -NT -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o ExitOnForwardFailure=yes -J <approved-jump> -i <existing-operator-key> -L 127.0.0.1:8092:127.0.0.1:8092 <approved-operator>@<vdsina>
 ```
 
 Then browse `http://127.0.0.1:8092/`. Verify the socket with
 `ss -ltnp`: no non-loopback listener is acceptable. Stopping this optional
-service does not stop the bot or alter SQLite/media.
+service does not stop the bot or alter SQLite/media. On Windows use
+`ops/ru/open-admin-journal.ps1 -Destination <user@vdsina> -IdentityFile <key-path> -JumpHost <user@jump>`.
+The jump host only transports encrypted SSH. No change to SSH keys, access
+rules or nginx is needed. Keep the session open; Ctrl+C closes the tunnel.
+Never re-enable the overseas unit or restore the old SQLite as a fallback.
 
 ## Incident triage
 

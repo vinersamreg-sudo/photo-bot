@@ -5,7 +5,10 @@ Do not copy these flags into other current documents.
 
 ## Topology
 
-- Hetzner VPS, Ubuntu 24.04 LTS.
+- VDSina is the production data host and sole MAX consumer. The private admin
+  journal also runs there, on loopback via SSH only. The former Hetzner
+  journal is disabled and lacks the required role marker; its historical
+  SQLite is not a fallback. Hetzner still handles AI and payment forwarding.
 - Application: `/opt/photo-bot`.
 - Runtime/deploy user: `photoapp`.
 - Python: `/opt/photo-bot/venv/bin/python`.

@@ -310,6 +310,7 @@ class AdminJournalTests(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("-m scripts.run_admin_journal", unit)
+        self.assertIn("ConditionPathExists=/etc/ravuna/roles/admin-journal-vdsina", unit)
         self.assertIn("--host 127.0.0.1", unit)
         self.assertIn("IPAddressDeny=any", unit)
         self.assertIn("IPAddressAllow=localhost", unit)
