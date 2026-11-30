@@ -6,6 +6,7 @@ import ssl
 import time
 import unittest
 import uuid
+from email.message import Message
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -108,6 +109,8 @@ class AiDiagnosticsTests(unittest.TestCase):
             self.assertEqual(st, 200)
             response = io.BytesIO(b'not a response')
             response.status = 200
+            response.headers = Message()
+            response.headers["Content-Length"] = str(len(response.getvalue()))
             return response
         obj = self.client([])
         obj.opener.open.side_effect = handle

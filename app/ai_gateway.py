@@ -33,6 +33,10 @@ CLIENT_NAME = ("DNS", "ravuna-core.internal")
 MAX_IMAGE = 15 * 1024 * 1024
 MAX_BODY = 41 * 1024 * 1024
 OP_TTL = 300
+REQUEST_SOCKET_TIMEOUT = 5
+REPLY_WRITE_TIMEOUT = 15
+REPLY_MAX_SECONDS = 60
+REPLY_CHUNK = 64 * 1024
 FAILURES = {
     "policy": PolicyRejectedError, "quota": ProviderQuotaError,
     "timeout": ProviderTimeoutError, "unavailable": ProviderUnavailableError,
@@ -182,6 +186,38 @@ class _Journal:
             self.conn.close()
 
 
+class IncompleteGatewayBody(OSError):
+    def __init__(self, expected, received):
+        super().__init__("Incomplete AI gateway response")
+        self.expected, self.received = expected, received
+
+
+def _write_reply_body(connection, output, data, deadline):
+    for offset in range(0, len(data), REPLY_CHUNK):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("AI gateway response write deadline")
+        connection.settimeout(min(REPLY_WRITE_TIMEOUT, remaining))
+        output.write(memoryview(data)[offset:offset + REPLY_CHUNK])
+
+
+def _read_reply_body(response):
+    lengths = response.headers.get_all("Content-Length", [])
+    if (response.headers.get("Transfer-Encoding") or len(lengths) != 1
+            or not re.fullmatch(r"[0-9]{1,9}", lengths[0])):
+        raise ValueError("Invalid AI gateway response framing")
+    expected = int(lengths[0])
+    if not 0 < expected <= MAX_BODY:
+        raise ValueError("Invalid AI gateway response size")
+    try:
+        raw = response.read(expected)
+    except http.client.IncompleteRead as exc:
+        raise IncompleteGatewayBody(expected, len(exc.partial)) from None
+    if len(raw) != expected:
+        raise IncompleteGatewayBody(expected, len(raw))
+    return raw
+
+
 def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key: str):
     if not _private_address(address):
         raise ValueError("AI gateway requires a loopback or private tunnel bind address")
@@ -196,22 +232,28 @@ def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key:
             pass
 
         def reply(self, status, data):
+            started = time.monotonic()
+            self.connection.settimeout(min(REPLY_WRITE_TIMEOUT, REPLY_MAX_SECONDS))
             self.send_response_only(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
-            self.wfile.write(data)
+            _write_reply_body(self.connection, self.wfile, data, started + REPLY_MAX_SECONDS)
 
         def do_POST(self):
             trace = Trace(self.headers.get("X-Ravuna-Operation"), "hetzner_gateway")
             attempt = attempt_number(self.headers.get("X-Ravuna-Attempt"))
             def respond(status, body, category):
-                trace.emit("http_reply", category, attempt, http_status=status)
+                started = time.monotonic()
+                trace.emit("http_reply", "sending" if category == "sent" else category, attempt,
+                           http_status=status, response_bytes=len(body))
                 try:
-                    return self.reply(status, body)
+                    self.reply(status, body)
+                    trace.emit("send_reply", "sent", attempt, started,
+                               http_status=status, response_bytes=len(body))
                 except OSError as exc:
-                    trace.emit("send_reply", "invalid_or_lost_response", attempt, http_status=status,
-                               exception_class=type(exc).__name__)
+                    trace.emit("send_reply", "invalid_or_lost_response", attempt, started, http_status=status,
+                               exception_class=type(exc).__name__, response_bytes=len(body))
                     raise
             if CLIENT_NAME not in self.connection.getpeercert().get("subjectAltName", ()):
                 return respond(403, b"{}", "tls_mtls")
@@ -249,7 +291,7 @@ def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key:
             conn, peer = super().get_request()
             trace = Trace(None, "hetzner_gateway")
             try:
-                conn.settimeout(5)
+                conn.settimeout(REQUEST_SOCKET_TIMEOUT)
                 return tls.wrap_socket(conn, server_side=True), peer
             except OSError as exc:
                 info = fault(exc, "vdsina_hetzner")
@@ -327,9 +369,7 @@ class RemoteImageProvider:
                     raise TimeoutError
                 with self.opener.open(request, timeout=remaining) as response:
                     gateway_status = status_code(getattr(response, "status", None))
-                    raw = response.read(MAX_BODY + 1)
-                if len(raw) > MAX_BODY:
-                    raise ValueError
+                    raw = _read_reply_body(response)
                 value = json.loads(raw)
                 result = base64.b64decode(value["image"], validate=True)
                 if not 0 < len(result) <= MAX_IMAGE:
@@ -341,7 +381,7 @@ class RemoteImageProvider:
                     http_status=value.get("http_status"), provider_duration_ms=value.get("duration_ms"),
                 )
                 trace.emit("gateway_result", "success", attempt + 1, attempt_started,
-                           gateway_http_status=gateway_status,
+                           gateway_http_status=gateway_status, response_bytes=len(raw),
                            **upstream_fields(status=value.get("http_status"), usage=value.get("usage")))
                 return completed
             except HTTPError as exc:
@@ -364,11 +404,15 @@ class RemoteImageProvider:
                 # prevent re-execution even if the first response was lost.
                 retrying = attempt == 0 and time.monotonic() < deadline
                 info = fault(exc, "vdsina_hetzner", received=gateway_status is not None)
+                if isinstance(exc, IncompleteGatewayBody):
+                    info.update(expected_bytes=exc.expected, received_bytes=exc.received)
                 category = info.pop("category")
                 trace.emit("gateway_exchange", category, attempt + 1, attempt_started,
                            gateway_http_status=gateway_status, retrying=retrying, **info)
                 if retrying:
                     continue
+                if isinstance(exc, IncompleteGatewayBody):
+                    raise ProviderUnavailableError("Incomplete AI gateway response") from None
                 raise ProviderTimeoutError("AI gateway outcome unavailable") from None
             except (ValueError, KeyError, TypeError, AttributeError) as exc:
                 trace.emit("decode_response", "invalid_or_lost_response", attempt + 1, attempt_started,
