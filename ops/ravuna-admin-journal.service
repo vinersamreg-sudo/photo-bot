@@ -1,6 +1,7 @@
 [Unit]
 Description=Ravuna loopback-only read-only admin journal
 After=network.target
+ConditionPathExists=/etc/ravuna/roles/admin-journal-vdsina
 
 [Service]
 Type=simple
