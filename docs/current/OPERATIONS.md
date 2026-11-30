@@ -251,6 +251,25 @@ model and credential presence without calling Gemini or generating an image.
 Operational reports and payment reconciliation open the existing SQLite file in
 `mode=ro` with `query_only=ON`; they do not initialize or migrate the database.
 
+## Private AI request diagnosis
+
+The VDSina polling service and private Hetzner Image gateway log structured
+records to their respective `ai-operations.jsonl` files. Join records by the
+existing opaque operation ID and transport attempt (1 or 2); neither is an
+account identifier. A TLS handshake can fail before HTTP, so only the client
+can attach the operation ID for that phase. Upstream HTTP, safe error code,
+request ID and numeric usage appear only when OpenAI supplied them.
+Diagnostics never store images, prompts, headers, paths, identity or raw
+exceptions. Transport/API behaviour and retry/deduplication are unchanged.
+
+Install the matching service drop-ins and logrotate templates from `ops/ru`.
+The files are private (0600); writers open on each append so rotation does not
+need a service restart. Each active file has a 2 MiB cap. Daily logrotate keeps
+six rotated files plus the active file; older records are removed. Check the
+rotation timer if a cap is reached. Keep these logs out of exports and backups.
+The existing approved live provider, model, timeouts and credentials are not
+set by these drop-ins.
+
 ## Backup and recovery proof
 
 **VDSina / REG.Облако (production).** The dedicated daily systemd timer uses

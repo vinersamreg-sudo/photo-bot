@@ -1,0 +1,10 @@
+/var/lib/ravuna-ai/ai-operations.jsonl {
+    daily
+    rotate 6
+    maxage 7
+    ifempty
+    missingok
+    compress
+    su ravuna-ai ravuna-ai
+    create 0600 ravuna-ai ravuna-ai
+}
