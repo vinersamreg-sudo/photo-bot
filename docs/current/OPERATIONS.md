@@ -260,7 +260,18 @@ account identifier. A TLS handshake can fail before HTTP, so only the client
 can attach the operation ID for that phase. Upstream HTTP, safe error code,
 request ID and numeric usage appear only when OpenAI supplied them.
 Diagnostics never store images, prompts, headers, paths, identity or raw
-exceptions. Transport/API behaviour and retry/deduplication are unchanged.
+exceptions. A short gateway body is detected against exactly one bounded
+`Content-Length` before JSON decoding. It uses the existing two-attempt
+transport path with the same ID and exact request body, just like a lost
+connection. A complete but malformed payload is not retried. The gateway
+replays only the existing single in-memory result (90-second TTL); after
+eviction or restart the durable ID receipt rejects the retry without repeating
+OpenAI. Images and serialized results are not written to disk on the gateway.
+TLS and inbound reads keep their 5-second socket timeout. Outbound TLS writes
+use 64 KiB blocks with a 15-second per-block bound and a 60-second total
+deadline. The caller's configured generation timeout is unchanged. Journal
+records distinguish sending, successful completion and failed sends and show
+response size; a truncated read records expected and received sizes, not bytes.
 
 Install the matching service drop-ins and logrotate templates from `ops/ru`.
 The files are private (0600); writers open on each append so rotation does not
