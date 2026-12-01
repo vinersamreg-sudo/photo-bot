@@ -1,0 +1,17 @@
+[Unit]
+Description=Read-only Ravuna 30/180 media retention preview
+
+[Service]
+Type=oneshot
+User=photoapp
+Group=photoapp
+WorkingDirectory=/opt/photo-bot
+EnvironmentFile=/opt/photo-bot/.env
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/opt/photo-bot/venv/bin/python -B -m ops.ru.retention_legal_dry_run
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+TimeoutStartSec=180

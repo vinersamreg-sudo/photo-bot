@@ -113,6 +113,42 @@ contract. Never print canonical strings containing real passwords.
 - Paid but original delivery failed: preserve entitlement and allow retry.
 - Refund execution stays disabled unless explicitly approved.
 
+### Sprint 39 staged order support (not a deployment)
+
+- With `RAVUNA_PURCHASE_SUPPORT_ENABLED`, MAX uses the immutable order snapshot
+  for “Мои покупки”. It accepts refund and quality/service claims regardless of
+  usage or expiry and sends a minimal outbox notice to the configured private
+  `RAVUNA_PURCHASE_ADMIN_CHAT_ID`. A review button requires that exact chat and
+  a configured owner. Customer comments stay out of channel notices.
+- Equal weighting within the original paid package: cumulative entitlement
+  refund in kopecks is `floor((2*P*K + N)/(2*N))`, where `P` is the net
+  purchase price, `N` is all paid edits plus originals, and `K` is the
+  cumulative number of rights surrendered. Subtract already paid unit refunds
+  and cap at the remaining cash. Round the cumulative amount, never the unit
+  price. For two used rights, the rest is 16.33 / 460.30 / 1963.47 RUB.
+  Separate documented quality decisions do not invent surrendered rights;
+  cap them independently by the remaining cash.
+- Use the restricted `python -m app.sprint39_operator` commands to review
+  details, approve and hold one package, link the exact confirmed invoice and
+  manual provider request ID, and reconcile. The new flow never calls Create.
+  Robokassa's official GetState does not attest the invoice; the operator must
+  match it in the provider cabinet before linking. The confirmed ID, amount
+  and `finished` are all required before adjusting ledgers; ambiguity leaves
+  the hold active. Do not retry a manual external submission blindly.
+  `cancel-unsent --no-submission-verified` is only for a case verified never
+  submitted in the cabinet. A lost or ambiguous response is not that proof.
+- A confirmed refund can still have outstanding fiscal work. Verify the
+  correction in Robokassa's actual fiscal channel or [Мой налог](https://www.nalog.gov.ru/rn05/news/activities_fts/16644045/).
+  For a partial refund record the corrected receipt on retained income; the
+  app registers the evidence, does not generate a fiscal receipt. Finish that
+  reconciliation before approving the next refund for the same order.
+- `RAVUNA_GRANT_TERMS_ENABLED` only issues dates for new grants and checkouts
+  with recorded terms. An old outstanding checkout keeps its prior terms even
+  after refresh or late ResultURL. FEFO uses the earliest future deadline,
+  then undated rights. Expiry does not mutate ledger quantities and purchased
+  balances remain visible for assistance. Verify the civil deadline calendar
+  and operational extension handling before commercial activation.
+
 ### Payment journey diagnostics and recovery
 
 Journey events use the existing private `payment_audit` table, with

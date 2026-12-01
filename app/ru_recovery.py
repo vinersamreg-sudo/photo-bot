@@ -748,6 +748,9 @@ def main(argv=None):
     parser.add_argument("--bucket")
     parser.add_argument("--region")
     parser.add_argument("--verified-bootstrap", type=Path)
+    parser.add_argument("--retention-journal", type=Path)
+    parser.add_argument("--retention-journal-sha256")
+    parser.add_argument("--retention-journal-not-before")
     args = parser.parse_args(argv)
     attempt = Attempt(args.command, start) if args.command in {'daily', 'watchdog', 'capacity'} else None
     try:
@@ -775,6 +778,16 @@ def main(argv=None):
                 # Validate fully before atomically exposing the restored tree.
                 staged = Path(work) / "verify"
                 result = _restore(manager, args.archive.name, phrase, staged, args.sha256)
+                if (os.environ.get("RAVUNA_RETENTION_JOURNAL_REQUIRED") == "true"
+                    or args.retention_journal or args.retention_journal_sha256 or args.retention_journal_not_before):
+                    from app.retention_gate import RetentionRestoreBlocked, screen_restore
+                    try:
+                        if not args.retention_journal_not_before:
+                            raise RetentionRestoreBlocked("Expected independent journal checkpoint is missing")
+                        result["retention_screen"] = screen_restore(staged, args.retention_journal,
+                            args.retention_journal_sha256, not_before=args.retention_journal_not_before)
+                    except RetentionRestoreBlocked as exc:
+                        raise BackupError("Restored data cannot be exposed before retention screening") from exc
                 if args.destination.exists() or args.destination.is_symlink():
                     raise BackupError("Restore destination appeared during verification")
                 staged.rename(args.destination)

@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from app.sprint39 import Sprint39
+from app.sprint39_max import legal_action, legal_panel, purchases_action, submitted
+
 import hashlib
 import logging
 import re
@@ -241,6 +244,7 @@ class MaxApplication:
     ) -> None:
         self.settings = settings
         self.database = database
+        self.sprint39 = Sprint39(database, getattr(demo_service, "clock", lambda: datetime.now(timezone.utc)))
         self.demo = demo_service
         self.transport = transport
         self.store = store or MaxConversationStore(database)
@@ -356,6 +360,21 @@ class MaxApplication:
             self._deactivate_active_keyboards(event)
             return False
         try:
+            if self.settings.purchase_support_enabled and (event.callback_payload or "").startswith("s39a:"):
+                authorized = (bool(self.settings.purchase_admin_chat_id)
+                              and event.chat_id == self.settings.purchase_admin_chat_id
+                              and event.user_id in self.settings.max_owner_user_ids)
+                parts = (event.callback_payload or "").split(":")
+                if authorized and len(parts) == 3 and parts[1] == "review":
+                    self.sprint39.review(parts[2], True)
+                if event.callback_id:
+                    self.transport.answer_callback(event.callback_id, "Принято" if authorized else "Нет доступа")
+                self.store.finish_event(event.event_key, True)
+                return True
+            if self.settings.purchase_admin_chat_id and event.chat_id == self.settings.purchase_admin_chat_id:
+                # Never interpret admin-channel activity as a customer interaction.
+                self.store.finish_event(event.event_key, True)
+                return True
             if (
                 not self.settings.max_public_access_enabled
                 and event.user_id not in self.settings.max_allowed_user_ids
@@ -631,6 +650,18 @@ class MaxApplication:
             return
         if event.event_type != "message_created":
             return
+        if self.settings.purchase_support_enabled:
+            with self.database.read() as connection:
+                if connection.execute("SELECT 1 FROM s39_case WHERE event_key=? AND subject=?",
+                                      (event.event_key, event.user_id)).fetchone():
+                    return
+            if self.sprint39.has_draft(event.user_id):
+                if event.image_url or not text or len(text) > 400:
+                    self._send_message(event.user_id, "Для заявления нужен текст до 400 символов, без файлов.",
+                                       (Button("Отмена", "s39p:cancel"),))
+                    return
+                self._send_view(event.user_id, submitted(self.sprint39.file_case(event.user_id, event.event_key, text)))
+                return
         if dialog.pending_action in {NAV_FEEDBACK_COMMENT, NAV_FEEDBACK}:
             self._receive_feedback_comment(event, dialog, event.text or "")
             return
@@ -1210,9 +1241,11 @@ class MaxApplication:
             )
 
     def _show_legal(self, user_id: str, dialog: MaxDialog, event_key: str) -> None:
-        self._send_view(user_id, legal_view())
+        self._send_view(user_id, legal_panel(self.sprint39, user_id) if self.settings.legal_v2_enabled else legal_view())
 
     def _show_main(self, user_id: str, dialog: MaxDialog, event_key: str) -> None:
+        if self.settings.purchase_support_enabled:
+            self.sprint39.discard_draft(user_id)
         account_id = self.adapter.ensure_account(user_id)
         balance = self.demo.commerce.balance(account_id).available
         originals = self.demo.commerce.entitlement_balance(account_id).available
@@ -1220,7 +1253,10 @@ class MaxApplication:
         self.store.update(user_id, user_id=account_id)
         payment_url = None
         payment_status_action = None
-        if balance == 0 and self.settings.payments_enabled:
+        if balance == 0 and self.settings.payments_enabled and (
+            not (self.settings.legal_v2_enabled or self.settings.grant_terms_enabled)
+            or self.sprint39.offer_current(user_id)
+        ):
             try:
                 order = self.payments.create_order(
                     account_id,
@@ -1233,10 +1269,14 @@ class MaxApplication:
             except (PaymentError, PaymentUnavailable) as exc:
                 self._record_payment_preparation_failure(exc)
                 LOGGER.warning("Start payment offer is temporarily unavailable")
-        self._send_view(
-            user_id,
-            self._main_view(balance, originals, payment_url, payment_status_action),
-        )
+        view = self._main_view(balance, originals, payment_url, payment_status_action)
+        self._send_view(user_id, self._s39_menu(view))
+
+    def _s39_menu(self, view):
+        extra = ((Button("Мои покупки", "s39p:list", 20),) if self.settings.purchase_support_enabled else ())
+        if self.settings.legal_v2_enabled:
+            extra += (Button("Мои данные и согласия", "s39l:open", 21),)
+        return View(view.text, view.buttons + extra)
 
     def _main_view(self, balance, originals, payment_url=None, payment_status_action=None):
         return main_menu(balance, originals, payment_url, payment_status_action,
@@ -1304,6 +1344,16 @@ class MaxApplication:
 
     def _callback(self, event: MaxIncomingEvent, dialog: MaxDialog) -> None:
         _revision, action = parse_versioned_action(event.callback_payload or "")
+        if self.settings.legal_v2_enabled and (action.startswith("s39l:") or action.startswith("legal:")):
+            action = action if action.startswith("s39l:") else "s39l:open"
+            self._send_view(event.user_id, legal_action(self.sprint39, self.settings, event.user_id, action, event.event_key))
+            return
+        if self.settings.purchase_support_enabled and action.startswith("s39p:"):
+            self._send_view(event.user_id, purchases_action(self.sprint39, event.user_id, action, event.event_key))
+            return
+        if self.settings.legal_v2_enabled and action.startswith("package:") and not self.sprint39.offer_current(event.user_id):
+            self._send_view(event.user_id, legal_panel(self.sprint39, event.user_id))
+            return
         if action == "feedback:back":
             self._leave_feedback(event, dialog)
             return
@@ -1362,7 +1412,7 @@ class MaxApplication:
         if action == "settings":
             if dialog.pending_action != NAV_SETTINGS:
                 self._show_navigation_view(
-                    event, dialog, settings_view(), NAV_SETTINGS
+                    event, dialog, self._s39_menu(settings_view()), NAV_SETTINGS
                 )
             return
         if action == "catalog:ideas":
@@ -1706,6 +1756,14 @@ class MaxApplication:
         if not event.image_url:
             self._send_message(event.user_id, "Пришлите фотографию 📷")
             return
+        photo_ticket = None
+        if self.settings.legal_v2_enabled:
+            if self.settings.legal_ai_route_approved:
+                photo_ticket = self.sprint39.consume_ticket(event.user_id)
+            if not photo_ticket:
+                self._send_message(event.user_id, "Не загружаю фото без отдельного основания и подтверждения.",
+                                   (Button("Мои данные и согласия", "s39l:open"), Button("Кто на фото?", "s39l:source", 1)))
+                return
         if dialog.pending_action == "two_sources":
             self._send_message(
                 event.user_id,
@@ -1714,6 +1772,8 @@ class MaxApplication:
             )
             return
         if dialog.pending_action == "second_source":
+            if photo_ticket and not self.sprint39.may_process(event.user_id, dialog.current_gallery_item_id):
+                raise InvalidInputError("The previous source requires a new work after revocation")
             self._receive_secondary_source(event, dialog)
             return
         destination = self.settings.temp_dir / f"max-{event.message_id or event.event_key}.upload"
@@ -1741,9 +1801,8 @@ class MaxApplication:
                     raise StorageFailureError("Source image download failed") from exc
                 raise
             try:
-                session = self.adapter.start_demo_with_implicit_consent(
-                    event.user_id, destination
-                )
+                session = (self.demo.start_session("max", event.user_id, destination) if photo_ticket else
+                           self.adapter.start_demo_with_implicit_consent(event.user_id, destination))
                 if len(image_urls) == 2:
                     self.adapter.add_secondary_source(
                         session.session_id, secondary_destination
@@ -1757,6 +1816,8 @@ class MaxApplication:
             item_id = connection.execute(
                 "SELECT gallery_item_id FROM demo_sessions WHERE id=?", (session.session_id,)
             ).fetchone()[0]
+        if photo_ticket:
+            self.sprint39.bind_work(event.user_id, item_id, photo_ticket)
         self._track(
             "photo_uploaded",
             session_id=session.session_id,
@@ -2276,6 +2337,13 @@ class MaxApplication:
         repeat: bool = False,
     ) -> None:
         dialog = self.store.get(event.user_id) or dialog
+        if self.settings.legal_v2_enabled and (
+            not self.settings.legal_ai_route_approved or
+            not self.sprint39.may_process(event.user_id, dialog.current_gallery_item_id)
+        ):
+            self._send_message(event.user_id, "Новый запуск недоступен без действующего основания для этой работы.",
+                               (Button("Мои данные и согласия", "s39l:open"), Button("← В меню", "menu", 1)))
+            return
         if not dialog.session_id or not self._session_is_usable(dialog.session_id):
             raise DemoExpiredError("The current source image is no longer available")
         if repeat and not dialog.current_version_id:

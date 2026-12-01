@@ -42,7 +42,7 @@ def _order_row(database: Database, invoice: int):
                       v.attempt_id AS version_attempt_id,i.user_id AS item_user_id,
                       a.user_id AS attempt_user_id,
                       r.amount_minor AS receipt_amount_minor,r.status AS receipt_status,
-                      g.status AS grant_status,l.available_credits,l.reserved_credits,
+                      g.status AS grant_status,l.available_credits,l.reserved_credits,l.refunded_credits,
                       l.consumed_credits,e.status AS entitlement_status,
                       (SELECT COUNT(*) FROM unlock_entitlements owned
                        WHERE owned.source_payment_order_id=o.id) AS entitlement_count,
@@ -82,6 +82,9 @@ def payment_show(database: Database, invoice: int) -> dict[str, Any]:
                FROM refund_intents WHERE order_id=? GROUP BY status""",
             (row["id"],),
         ).fetchall()
+        manual_cases = connection.execute("""SELECT status,COUNT(*) n,COALESCE(SUM(approved_minor),0) minor,
+            SUM(CASE WHEN status='refunded' AND npd_at IS NULL THEN 1 ELSE 0 END) fiscal_pending
+            FROM s39_case WHERE order_id=? AND kind='refund' GROUP BY status""", (row["id"],)).fetchall()
     status = str(row["status"])
     original_available = bool(row["original_path"] and Path(row["original_path"]).is_file())
     if row["payment_purpose"] == "account_topup":
@@ -104,7 +107,17 @@ def payment_show(database: Database, invoice: int) -> dict[str, Any]:
         and row["currency"] == "RUB"
     )
     is_pack = is_continuation_package(str(row["product_code"]))
-    if is_pack and status in PAID_STATES:
+    has_manual_refund = any(r["status"] == "refunded" for r in manual_cases)
+    if is_pack and has_manual_refund and status in ECONOMICALLY_PAID_STATES:
+        unlock_consistent = bool(
+            row["grant_status"] == ("refunded" if status == PaymentStatus.REFUNDED.value else "active")
+            and int(row["entitlement_count"] or 0) == int(row["unlock_entitlement_quantity"] or 0)
+            and int(row["active_entitlement_count"] or 0) + int(row["refunded_entitlement_count"] or 0)
+            == int(row["unlock_entitlement_quantity"] or 0)
+            and sum(int(row[k] or 0) for k in ("available_credits", "reserved_credits", "consumed_credits", "refunded_credits"))
+            == int(row["generation_credit_quantity"] or 0)
+        )
+    elif is_pack and status in PAID_STATES:
         unlock_consistent = bool(
             row["grant_status"] == "active"
             and int(row["entitlement_count"] or 0)
@@ -164,6 +177,8 @@ def payment_show(database: Database, invoice: int) -> dict[str, Any]:
         } if is_pack else None,
         "receipt_status": row["receipt_status"],
         "refunded_rub": int(row["refunded_amount_minor"] or 0) / 100,
+        "manual_refund_cases": {r["status"]: {"count": r["n"], "amount_minor": r["minor"],
+                                             "fiscal_pending": r["fiscal_pending"]} for r in manual_cases},
         "refunds": {
             str(item["status"]): {
                 "count": int(item["count"]),

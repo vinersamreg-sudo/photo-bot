@@ -329,3 +329,20 @@ class RobokassaProvider:
             raise RobokassaError("Robokassa refund status response was invalid") from exc
         label = str(payload.get("label", "unknown")) if isinstance(payload, dict) else "unknown"
         return label, response.status_code
+
+    def verified_refund_status(self, request_id: str) -> tuple[str, str, int]:
+        """Official GetState, strict identity and exact minor-unit amount; never POST."""
+        try:
+            response = self.client.get(self.refund_status_url, params={"id": request_id})
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload, dict) or payload.get("requestId", "").lower() != request_id:
+                raise ValueError
+            label = payload.get("label")
+            value = Decimal(str(payload["amount"])) * 100
+            if (label not in {"processing", "finished", "canceled"} or not value.is_finite()
+                or not 0 < value <= 100_000_000 or value != value.to_integral_value()):
+                raise ValueError
+            return (request_id, label, int(value))
+        except (httpx.HTTPError, ValueError, TypeError, AttributeError, KeyError, InvalidOperation) as exc:
+            raise RobokassaError("Refund status not confirmed") from exc

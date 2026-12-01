@@ -1,5 +1,35 @@
 # Operations
 
+## Sprint 39 — pre-release
+
+On an isolated deployment only, register exact published bytes by hash via
+`python -m app.sprint39_operator register-document KIND VERSION SHA256 URL`.
+All features and timers are inactive by default. Separate switches permit
+purchase intake without enabling the legal/AI path. Before enabling flags,
+verify the private administrative channel and its owner allowlist; never point
+the new service to an announcements channel. `ravuna-s39-notices.timer` uses
+the existing bot to send only, never to poll. A notice in `claimed` or
+`needs_review` must be checked in MAX before manual retry.
+
+The retention timer stages a read-only 30/180 plan; it never unlinks files.
+The 01.12.2026 14:41 Samara read-only run found 232 candidates, 295 versions,
+1,022 files and 723,565,464 bytes; of 17 works linked to open orders, none was
+in the candidate set. The historical 13:02 scan stored counts, not a row ID
+list: use a fresh checkpoint under the writer fence before an eventual
+removal. Check open legal holds outside orders, which cannot be inferred
+solely from SQLite. Do not treat a preview or a request as a destruction event.
+
+For any future retention execution, retain the independent journal outside
+the restored snapshot: hash-pinned export, source event evidence, exact
+relative private media paths and closed subject refs; never fabricate the
+event. Use the existing isolated RU restore with
+`RAVUNA_RETENTION_JOURNAL_REQUIRED=true`, `--retention-journal`,
+`--retention-journal-sha256`, and `--retention-journal-not-before` from the
+independently verified current checkpoint (not the archive time).
+It refuses to hand out a restored tree containing blocked SQLite rows or
+files and rejects absent, unchecked or malformed evidence. Until an actual
+redaction rehearsal and separate approval, keep destructive retention off.
+
 ## Prepared Referral V2 (default OFF; schema16)
 
 Preparation is not production activation. `REFERRAL_V2_ENABLED=false` preserves

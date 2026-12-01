@@ -347,3 +347,16 @@ never reuse a `pending` order whose `expires_at` has passed.
 Run `python scripts/test_fast.py max` for scoped MAX changes. Add named application
 tests for exact callback/state behavior. Real MAX walkthrough is T4 and requires
 explicit authorization.
+## Sprint 39 — prepared, not active
+
+The fail-closed legal path separates the offer, personal data and AI transfer
+decisions, records the exact immutable edition and keeps past acceptance
+events unchanged. “Мои данные и согласия” remains available after refusal or
+withdrawal; purchase support is independent of consent. The upload ticket is
+for one photo message containing only the user's own images. Other people
+and minors are routed to support and the bot does not download the files.
+
+“Мои покупки” shows dated, owned purchases, each package's counts, expiry
+and state. It accepts both refund and service complaints with a bounded
+optional comment and keeps per-order history. The initial amount is only an
+estimate. Confirmed outcomes are delivered to the customer's own MAX dialog.

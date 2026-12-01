@@ -32,6 +32,9 @@ def payment_status(settings: Settings, database: Database) -> dict[str, Any]:
         refund_rows = connection.execute(
             "SELECT status,COUNT(*) AS count,COALESCE(SUM(amount_minor),0) AS amount FROM refund_intents GROUP BY status"
         ).fetchall()
+        manual_cases = connection.execute("""SELECT status,COUNT(*) count,COALESCE(SUM(approved_minor),0) amount,
+                 SUM(CASE WHEN status='refunded' AND npd_at IS NULL THEN 1 ELSE 0 END) fiscal_pending
+                 FROM s39_case WHERE kind='refund' GROUP BY status""").fetchall()
         rejected = connection.execute(
             "SELECT COUNT(*) FROM payment_events WHERE status='rejected'"
         ).fetchone()[0]
@@ -73,6 +76,8 @@ def payment_status(settings: Settings, database: Database) -> dict[str, Any]:
         ),
         "orders": orders,
         "refunds": refunds,
+        "manual_refund_cases": {r["status"]: {"count": r["count"], "amount_minor": r["amount"],
+                                             "fiscal_pending": r["fiscal_pending"]} for r in manual_cases},
         "rejected_webhooks": int(rejected),
         "duplicate_payment_events": int(duplicate_events),
         "original_delivery_pending": int(pending_delivery),

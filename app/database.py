@@ -1038,6 +1038,8 @@ class Database:
             connection.executescript(PENDING_EDIT_SCHEMA)
             connection.executescript(PROVIDER_CONTEXT_SCHEMA)
             connection.executescript(COMMERCE_SCHEMA)
+            from app.sprint39_schema import DDL as SPRINT39_SCHEMA
+            connection.executescript(SPRINT39_SCHEMA)
             connection.executescript(GROWTH_SCHEMA)
             account_columns = {
                 row[1] for row in connection.execute("PRAGMA table_info(user_credit_accounts)")
