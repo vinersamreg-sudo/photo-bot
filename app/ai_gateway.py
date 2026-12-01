@@ -12,6 +12,7 @@ import json
 import re
 import sqlite3
 import ssl
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -33,6 +34,7 @@ CLIENT_NAME = ("DNS", "ravuna-core.internal")
 MAX_IMAGE = 15 * 1024 * 1024
 MAX_BODY = 41 * 1024 * 1024
 OP_TTL = 300
+REPLAY_TTL = 90
 REQUEST_SOCKET_TIMEOUT = 5
 REPLY_WRITE_TIMEOUT = 15
 REPLY_MAX_SECONDS = 60
@@ -76,12 +78,52 @@ class Gateway:
         self.journal = journal
         self.provider = provider
         self.last = None
+        self._cache_lock = threading.Lock()
+        self._cache_timer = None
+        self._cache_token = None
         with self._db() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS attempted (id TEXT PRIMARY KEY, expires INTEGER NOT NULL)")
 
-    def expire(self):
-        if self.last is not None and time.monotonic() >= self.last[3]:
-            self.last = None
+    def _clear_cache_locked(self):
+        self.last = None
+        self._cache_token = None
+        if self._cache_timer is not None:
+            self._cache_timer.cancel()
+            self._cache_timer = None
+
+    def _arm_cache_timer_locked(self, token, delay):
+        # The callback holds only an opaque token, never the response bytes.
+        timer = threading.Timer(delay, self._evict_cache, (token,))
+        timer.daemon = True
+        self._cache_timer = timer
+        timer.start()
+
+    def _evict_cache(self, token):
+        with self._cache_lock:
+            if self._cache_token is not token:
+                return
+            remaining = self.last[3] - time.monotonic()
+            if remaining > 0:
+                # An early wakeup must not shorten the replay window.
+                self._arm_cache_timer_locked(token, remaining)
+            else:
+                self._clear_cache_locked()
+
+    def _cache_reply(self, operation, digest, reply):
+        with self._cache_lock:
+            self._clear_cache_locked()
+            self.last = operation, digest, reply, time.monotonic() + REPLAY_TTL
+            self._cache_token = object()
+            self._arm_cache_timer_locked(self._cache_token, self.last[3] - time.monotonic())
+
+    def _replay_snapshot(self):
+        with self._cache_lock:
+            if self.last is None:
+                return None
+            if time.monotonic() >= self.last[3]:
+                self._clear_cache_locked()
+                return None
+            return self.last
 
     def _db(self):
         # Connection context manager does not close sqlite connections.
@@ -89,7 +131,9 @@ class Gateway:
 
     def edit(self, raw: bytes, attempt=None) -> tuple[int, bytes]:
         trace = Trace(None, "hetzner_gateway")
-        self.expire()
+        # Preserve the arrival-time window of the existing synchronous gateway.
+        # Only a request already being validated can hold this local reference.
+        replay = self._replay_snapshot()
         if not 0 < len(raw) <= MAX_BODY:
             trace.emit("validate", "invalid_request", attempt, http_status=413)
             return 413, _json({"error": "unavailable"})
@@ -129,16 +173,18 @@ class Gateway:
             trace.emit("validate", "invalid_request", attempt, http_status=400, exception_class=type(exc).__name__)
             return 400, _json({"error": "unavailable"})
         digest = hashlib.sha256(raw).digest()
-        if self.last is not None and self.last[0] == operation and self.last[1] == digest:
-            trace.emit("idempotency", "replayed", attempt, http_status=self.last[2][0])
-            return self.last[2]
+        if replay is not None and replay[:2] == (operation, digest):
+            trace.emit("idempotency", "replayed", attempt, http_status=replay[2][0])
+            return replay[2]
+        del replay
         with self._db() as conn:
             conn.execute("DELETE FROM attempted WHERE expires<?", (now,))
             inserted = conn.execute("INSERT OR IGNORE INTO attempted VALUES(?,?)", (operation, issued + OP_TTL)).rowcount
         if not inserted:
             trace.emit("idempotency", "gateway_error", attempt, http_status=409, detail="duplicate_blocked")
             return 409, _json({"error": "unavailable"})
-        self.last = None
+        with self._cache_lock:
+            self._clear_cache_locked()
         upstream = {}
         token = OBSERVED.set(upstream if trace.path else None)
         sent = time.monotonic()
@@ -168,7 +214,7 @@ class Gateway:
             reply = 422, _json({"error": error})
         finally:
             OBSERVED.reset(token)
-        self.last = operation, digest, reply, time.monotonic() + 90
+        self._cache_reply(operation, digest, reply)
         return reply
 
 
@@ -284,9 +330,6 @@ def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key:
             return respond(status, body, "sent")
 
     class Server(HTTPServer):
-        def service_actions(self):
-            gateway.expire()
-
         def get_request(self):
             conn, peer = super().get_request()
             trace = Trace(None, "hetzner_gateway")

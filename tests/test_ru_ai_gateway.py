@@ -66,6 +66,74 @@ class RuAiGatewayTests(TestCase):
         gateway = Gateway(self.journal, provider)
         self.assertEqual(gateway.edit(self.request()), (422, b'{"error":"policy"}'))
 
+    def test_idle_eviction_keeps_original_window_and_receipt(self):
+        gateway = Gateway(self.journal, self.provider)
+        raw = self.request()
+        with patch("app.ai_gateway.time") as clock, patch("app.ai_gateway.threading.Timer") as timer:
+            clock.time.return_value = time.time()
+            clock.monotonic.return_value = 100
+            first = gateway.edit(raw)
+            self.assertEqual(first[0], 200)
+            delay, callback, args = timer.call_args.args
+            self.assertEqual(delay, 90)
+            clock.monotonic.return_value = 189
+            callback(*args)  # early wakeup: preserve the last second of replay
+            self.assertEqual(timer.call_args.args[0], 1)
+            self.assertEqual(gateway.edit(raw), first)
+            self.assertEqual(timer.call_count, 2)  # replay did not re-arm
+            clock.monotonic.return_value = 190
+            callback(*args)
+            self.assertIsNone(gateway.last)  # no incoming request needed to clear bytes
+            self.assertIsNone(gateway._cache_timer)
+            self.assertEqual(gateway.edit(raw)[0], 409)
+            self.assertEqual(self.mock.images.edit.call_count, 1)
+
+    def test_obsolete_callback_cannot_evict_new_reply(self):
+        gateway = Gateway(self.journal, self.provider)
+        with patch("app.ai_gateway.threading.Timer") as timer:
+            gateway._cache_reply("old", b"old", (200, b"old-result"))
+            _, callback, args = timer.call_args.args
+            gateway._cache_reply("new", b"new", (200, b"new-result"))
+            callback(*args)
+            self.assertEqual(gateway._replay_snapshot()[:3], ("new", b"new", (200, b"new-result")))
+
+    def test_arrival_before_deadline_can_finish_validation_after_it(self):
+        gateway = Gateway(self.journal, self.provider)
+        raw, decode = self.request(), json.loads
+        with patch("app.ai_gateway.time") as clock, patch("app.ai_gateway.threading.Timer") as timer:
+            clock.time.return_value = time.time()
+            clock.monotonic.return_value = 100
+            first = gateway.edit(raw)
+            self.assertEqual(first[0], 200)
+            _, callback, args = timer.call_args.args
+            clock.monotonic.return_value = 189.99
+
+            def validate_crossing_deadline(body):
+                clock.monotonic.return_value = 190
+                callback(*args)
+                return decode(body)
+
+            with patch("app.ai_gateway.json.loads", side_effect=validate_crossing_deadline):
+                self.assertEqual(gateway.edit(raw), first)
+            self.assertIsNone(gateway.last)
+            self.assertEqual(gateway.edit(raw)[0], 409)
+            self.assertEqual(self.mock.images.edit.call_count, 1)
+
+    def test_real_background_timer_clears_an_idle_gateway(self):
+        gateway = Gateway(self.journal, self.provider)
+        fired = threading.Event()
+        original = gateway._evict_cache
+
+        def evict(token):
+            original(token)
+            if gateway.last is None:
+                fired.set()
+
+        with patch("app.ai_gateway.REPLAY_TTL", 0.02), patch.object(gateway, "_evict_cache", evict):
+            gateway._cache_reply("synthetic", b"d", (200, b"synthetic-result"))
+            self.assertTrue(fired.wait(2))
+            self.assertIsNone(gateway.last)
+
     def test_mock_is_never_selected_in_public_or_paid_mode(self):
         settings = Settings(base_dir=self.root, image_provider="openai", openai_image_model="fixture",
                             openai_api_key="", app_env="test",
