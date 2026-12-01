@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.sprint39 import issue_terms
+
 import hashlib
 import sqlite3
 from dataclasses import dataclass
@@ -265,10 +267,12 @@ class CommerceService:
         database: Database,
         clock: Callable[[], datetime] = _utc_now,
         paid_retention_days: int = 180,
+        grant_terms_enabled: bool = False,
     ) -> None:
         self.database = database
         self.clock = clock
         self.paid_retention_days = paid_retention_days
+        self.grant_terms_enabled = grant_terms_enabled
 
     @staticmethod
     def _balance_row(row: sqlite3.Row) -> CreditBalance:
@@ -286,6 +290,7 @@ class CommerceService:
         user_id: str,
         *,
         historical_consumed: int = 0,
+        new_user: bool = False,
     ) -> CreditBalance:
         row = connection.execute(
             "SELECT * FROM user_credit_accounts WHERE user_id=?", (user_id,)
@@ -295,22 +300,38 @@ class CommerceService:
             row = connection.execute(
                 "SELECT * FROM user_credit_accounts WHERE user_id=?", (user_id,)
             ).fetchone()
+            if new_user and self.grant_terms_enabled:
+                lots = connection.execute("""SELECT id FROM generation_credit_lots
+                  WHERE user_id=? AND source_type='initial_free'""", (user_id,)).fetchall()
+                for lot in lots:
+                    issue_terms(connection, "edit", lot[0], "welcome", self.clock())
         if row is None:
             raise InvalidInputError("Credit account could not be initialized")
         return self._balance_row(row)
 
     def balance(self, user_id: str) -> CreditBalance:
         with self.database.transaction() as connection:
-            return self.ensure_initial_grant(connection, user_id)
+            balance = self.ensure_initial_grant(connection, user_id)
+            unavailable = connection.execute("""SELECT COALESCE(SUM(l.available_credits),0)
+                 FROM generation_credit_lots l LEFT JOIN s39_right_terms t ON t.kind='edit' AND t.right_id=l.id
+                 WHERE l.user_id=? AND (t.valid_until<=? OR EXISTS(SELECT 1 FROM s39_case x
+                 WHERE x.order_id=l.source_payment_order_id AND x.status IN ('held','sent_to_provider')))""",
+                 (user_id, _iso(self.clock()))).fetchone()[0]
+            return CreditBalance(balance.available - unavailable, balance.reserved, balance.total_granted,
+                                 balance.total_consumed, balance.total_refunded)
 
     def entitlement_balance(self, user_id: str) -> EntitlementBalance:
         with self.database.read() as connection:
             rows = {
                 row["status"]: int(row["quantity"])
                 for row in connection.execute(
-                    """SELECT status,COUNT(*) AS quantity FROM unlock_entitlements
-                       WHERE user_id=? GROUP BY status""",
-                    (user_id,),
+                    """SELECT e.status,COUNT(*) AS quantity FROM unlock_entitlements e
+                       LEFT JOIN s39_right_terms t ON t.kind='original' AND t.right_id=e.id
+                       WHERE e.user_id=? AND (e.status<>'available' OR
+                         ((t.valid_until IS NULL OR t.valid_until>?) AND NOT EXISTS(
+                          SELECT 1 FROM s39_case x WHERE x.order_id=e.source_payment_order_id
+                          AND x.status IN ('held','sent_to_provider')))) GROUP BY e.status""",
+                    (user_id, _iso(self.clock())),
                 ).fetchall()
             }
         return EntitlementBalance(
@@ -370,6 +391,8 @@ class CommerceService:
                    ) VALUES(?,?,'admin',?,?,?,?)""",
                 (lot_id, user_id, delta, delta, now, now),
             )
+            if self.grant_terms_enabled and reason in {"referral_first_success", "referral_v2_inviter", "referral_v2_registration"}:
+                issue_terms(connection, "edit", lot_id, "referral", self.clock())
             connection.execute(
                 """UPDATE user_credit_accounts SET
                    available_generation_credits=available_generation_credits+?,
@@ -380,8 +403,10 @@ class CommerceService:
         else:
             remaining = -delta
             lots = connection.execute(
-                """SELECT * FROM generation_credit_lots
-                   WHERE user_id=? AND status='active' AND available_credits>0
+                """SELECT * FROM generation_credit_lots l
+                   WHERE user_id=? AND status='active' AND available_credits>0 AND NOT EXISTS(
+                     SELECT 1 FROM s39_case x WHERE x.order_id=l.source_payment_order_id
+                        AND x.status IN ('held','sent_to_provider'))
                    ORDER BY created_at,id""",
                 (user_id,),
             ).fetchall()
@@ -513,15 +538,20 @@ class CommerceService:
         if delta > 0:
             for index in range(delta):
                 token = f"admin:{idempotency_key}:{index}"
+                entitlement_id = uuid4().hex
                 connection.execute(
                     """INSERT INTO unlock_entitlements(
                            id,user_id,source_payment_order_id,status,created_at,updated_at
                        ) VALUES(?,?,?,'available',?,?)""",
-                    (uuid4().hex, user_id, token, now, now),
+                    (entitlement_id, user_id, token, now, now),
                 )
+                if self.grant_terms_enabled and reason in {"referral_v2_inviter", "referral_v2_registration"}:
+                    issue_terms(connection, "original", entitlement_id, "referral", self.clock())
         else:
             available = connection.execute(
-                """SELECT id FROM unlock_entitlements WHERE user_id=? AND status='available'
+                """SELECT id FROM unlock_entitlements e WHERE user_id=? AND status='available'
+                   AND NOT EXISTS(SELECT 1 FROM s39_case x WHERE x.order_id=e.source_payment_order_id
+                                            AND x.status IN ('held','sent_to_provider'))
                    ORDER BY created_at,id LIMIT ?""",
                 (user_id, -delta),
             ).fetchall()
@@ -570,18 +600,21 @@ class CommerceService:
         account = self.ensure_initial_grant(connection, user_id)
         if account.available <= 0:
             raise DemoLimitError("Generation balance is exhausted")
+        now = _iso(self.clock())
         lot = connection.execute(
-            """SELECT * FROM generation_credit_lots
-               WHERE user_id=? AND status='active' AND available_credits>0
-               ORDER BY created_at,id LIMIT 1""",
-            (user_id,),
+            """SELECT l.* FROM generation_credit_lots l LEFT JOIN s39_right_terms t ON t.kind='edit' AND t.right_id=l.id
+               WHERE l.user_id=? AND l.status='active' AND l.available_credits>0
+                 AND (t.valid_until IS NULL OR t.valid_until>?) AND NOT EXISTS(
+                 SELECT 1 FROM s39_case x WHERE x.order_id=l.source_payment_order_id
+                   AND x.status IN ('held','sent_to_provider'))
+               ORDER BY t.valid_until IS NULL,t.valid_until,l.created_at,l.id LIMIT 1""",
+            (user_id, now),
         ).fetchone()
         if lot is None:
             # A refund hold intentionally removes a paid lot from the spendable
             # set while the durable account totals remain auditable.  Treat this
             # as an unavailable balance, not as corrupt user input.
             raise DemoLimitError("Generation balance is temporarily unavailable")
-        now = _iso(self.clock())
         reservation_id = uuid4().hex
         connection.execute(
             """UPDATE user_credit_accounts
@@ -833,6 +866,14 @@ class CommerceService:
                 now,
             ),
         )
+        if connection.execute("SELECT 1 FROM s39_checkout_terms WHERE order_id=? AND days=365", (payment_order_id,)).fetchone():
+            paid = connection.execute("SELECT paid_at FROM payment_orders WHERE id=?", (payment_order_id,)).fetchone()
+            if not paid or not paid[0]:
+                raise InvalidInputError("Terms require confirmed payment timestamp")
+            anchor = datetime.fromisoformat(paid[0])
+            issue_terms(connection, "edit", lot_id, "purchase", anchor)
+            for entry in entitlement_ids:
+                issue_terms(connection, "original", entry, "purchase", anchor)
         new_balance = account.available + generation_credit_quantity
         connection.execute(
             """INSERT INTO credit_ledger(
@@ -895,9 +936,12 @@ class CommerceService:
             if current["unlock_status"] == "unlocked":
                 return UnlockResult(version_id, original_path, current["unlock_entitlement_id"], False)
             entitlement = connection.execute(
-                """SELECT * FROM unlock_entitlements
-                   WHERE user_id=? AND status='available' ORDER BY created_at,id LIMIT 1""",
-                (user_id,),
+                """SELECT e.* FROM unlock_entitlements e LEFT JOIN s39_right_terms t ON t.kind='original' AND t.right_id=e.id
+                   WHERE e.user_id=? AND e.status='available' AND (t.valid_until IS NULL OR t.valid_until>?)
+                   AND NOT EXISTS(SELECT 1 FROM s39_case x WHERE x.order_id=e.source_payment_order_id
+                                  AND x.status IN ('held','sent_to_provider'))
+                   ORDER BY t.valid_until IS NULL,t.valid_until,e.created_at,e.id LIMIT 1""",
+                (user_id, _iso(self.clock())),
             ).fetchone()
             if entitlement is None:
                 raise PaymentRequiredError("No original entitlement is available")
@@ -983,9 +1027,12 @@ class CommerceService:
             if in_flight is not None:
                 raise InvalidInputError("Original delivery is already in progress")
             entitlement = connection.execute(
-                """SELECT * FROM unlock_entitlements
-                   WHERE user_id=? AND status='available' ORDER BY created_at,id LIMIT 1""",
-                (user_id,),
+                """SELECT e.* FROM unlock_entitlements e LEFT JOIN s39_right_terms t ON t.kind='original' AND t.right_id=e.id
+                   WHERE e.user_id=? AND e.status='available' AND (t.valid_until IS NULL OR t.valid_until>?)
+                   AND NOT EXISTS(SELECT 1 FROM s39_case x WHERE x.order_id=e.source_payment_order_id
+                                  AND x.status IN ('held','sent_to_provider'))
+                   ORDER BY t.valid_until IS NULL,t.valid_until,e.created_at,e.id LIMIT 1""",
+                (user_id, _iso(self.clock())),
             ).fetchone()
             if entitlement is None:
                 raise PaymentRequiredError("No original entitlement is available")
@@ -1207,6 +1254,9 @@ class CommerceService:
     def hold_pack_for_refund(
         self, connection: sqlite3.Connection, payment_order_id: str
     ) -> None:
+        if connection.execute("SELECT 1 FROM s39_case WHERE order_id=? AND status IN ('held','sent_to_provider','refunded')",
+                              (payment_order_id,)).fetchone():
+            raise PaymentRequiredError("This package is managed by the manual refund process")
         grant = connection.execute(
             """SELECT g.*,l.available_credits,l.reserved_credits,l.consumed_credits,
                       COUNT(e.id) AS entitlement_count,

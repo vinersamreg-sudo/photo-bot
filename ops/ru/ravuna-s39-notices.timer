@@ -1,0 +1,9 @@
+[Unit]
+Description=Ravuna Sprint 39 durable notice outbox
+
+[Timer]
+OnCalendar=*-*-* *:00/5:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

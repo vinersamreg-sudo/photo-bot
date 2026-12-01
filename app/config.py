@@ -124,6 +124,11 @@ class Settings:
     max_poll_observe_only: bool = True
     max_public_access_enabled: bool = False
     max_single_screen_ui_enabled: bool = True
+    legal_v2_enabled: bool = False
+    legal_ai_route_approved: bool = False
+    grant_terms_enabled: bool = False
+    purchase_support_enabled: bool = False
+    purchase_admin_chat_id: str = field(default="", repr=False)
     referral_v2_enabled: bool = False
     referral_promo_grants_enabled: bool = True
     max_owner_user_ids: tuple[str, ...] = ()
@@ -509,7 +514,20 @@ def load_settings(
             if parsed.scheme != "https" or parsed.hostname != "services.robokassa.ru":
                 raise ValueError(f"{name} must use services.robokassa.ru over HTTPS")
 
+    legal_v2 = _boolean(values, "RAVUNA_LEGAL_V2_ENABLED", False)
+    grant_terms = _boolean(values, "RAVUNA_GRANT_TERMS_ENABLED", False)
+    purchase_support = _boolean(values, "RAVUNA_PURCHASE_SUPPORT_ENABLED", False)
+    purchase_chat = values.get("RAVUNA_PURCHASE_ADMIN_CHAT_ID", "").strip()
+    if (legal_v2 or purchase_support) and (not owner_user_ids or not purchase_chat.lstrip("-").isdecimal()):
+        raise ValueError("Sprint 39 requires owners and a private administrative chat")
+    if grant_terms and not (legal_v2 and purchase_support):
+        raise ValueError("New grant terms require the separate legal and purchase flows")
     return Settings(
+        legal_v2_enabled=legal_v2,
+        legal_ai_route_approved=_boolean(values, "RAVUNA_LEGAL_AI_ROUTE_APPROVED", False),
+        grant_terms_enabled=grant_terms,
+        purchase_support_enabled=purchase_support,
+        purchase_admin_chat_id=purchase_chat,
         openai_api_key=values.get("OPENAI_API_KEY", "").strip(),
         openai_image_model=image_model,
         app_env=app_env,

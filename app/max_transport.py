@@ -414,6 +414,19 @@ class MaxApiClient:
             )
         return str(message_id)
 
+    def send_admin_purchase_message(self, chat_id: str, text: str, buttons: Sequence[Button] = ()) -> None:
+        if not chat_id or not chat_id.lstrip("-").isdecimal():
+            raise MaxTransportError("Private administrative chat is not configured", kind="configuration_missing")
+        body = {"text": text, "notify": True}
+        attachments = self._keyboard(buttons)
+        if attachments:
+            body["attachments"] = attachments
+        data = self._request("POST", "/messages", stage="purchase_admin_notice",
+                             params={"chat_id": chat_id}, json=body)
+        message = data.get("message") if isinstance(data.get("message"), dict) else data
+        if not ((message.get("body") or {}).get("mid")):
+            raise MaxTransportError("MAX did not confirm administrative delivery", kind="invalid_response")
+
     def edit_message(
         self,
         message_id: str,

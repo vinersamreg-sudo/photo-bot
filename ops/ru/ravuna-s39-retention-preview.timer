@@ -1,0 +1,9 @@
+[Unit]
+Description=Preview Ravuna 30/180 candidates without deleting
+
+[Timer]
+OnCalendar=*-*-* 07:10:00 Europe/Samara
+Persistent=true
+
+[Install]
+WantedBy=timers.target

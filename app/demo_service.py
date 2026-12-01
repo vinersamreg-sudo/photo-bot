@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.sprint39 import Sprint39
+
 import json
 import sqlite3
 import threading
@@ -87,7 +89,8 @@ class DemoService:
         self.watermarker = watermarker
         self.provider = provider
         self.commerce = CommerceService(
-            database, clock, paid_retention_days=settings.paid_retention_days
+            database, clock, paid_retention_days=settings.paid_retention_days,
+            grant_terms_enabled=settings.grant_terms_enabled,
         )
         self.provider_context_service = provider_context_service
         self.gallery = GalleryService(
@@ -124,7 +127,7 @@ class DemoService:
                     "INSERT INTO users(id,platform,platform_user_id,created_at) VALUES(?,?,?,?)",
                     (user_id, platform, platform_user_id, iso(now)),
                 )
-            self.commerce.ensure_initial_grant(connection, user_id)
+            self.commerce.ensure_initial_grant(connection, user_id, new_user=user is None)
         return user_id
 
     def start_session(self, platform: str, platform_user_id: str, source: Path) -> DemoSessionInfo:
@@ -145,7 +148,7 @@ class DemoService:
                 )
             else:
                 user_id = user["id"]
-            self.commerce.ensure_initial_grant(connection, user_id)
+            self.commerce.ensure_initial_grant(connection, user_id, new_user=user is None)
             existing = connection.execute(
                 "SELECT * FROM demo_sessions WHERE user_id=?", (user_id,)
             ).fetchone()
@@ -374,6 +377,15 @@ class DemoService:
             ).fetchone()
             if not session or session["status"] != "active":
                 raise DemoLimitError("Demo session is not active")
+            subject = None
+            if self.settings.legal_v2_enabled:
+                identity = connection.execute("SELECT platform,platform_user_id FROM users WHERE id=?",
+                                              (session["user_id"],)).fetchone()
+                if identity and identity["platform"] == "max":
+                    subject = identity["platform_user_id"]
+                    if not self.settings.legal_ai_route_approved or not Sprint39(self.database, self.clock).may_process(
+                            subject, session["gallery_item_id"], connection=connection):
+                        raise InvalidInputError("New processing is blocked by consent or photo basis")
             if now >= datetime.fromisoformat(session["expires_at"]):
                 connection.execute(
                     "UPDATE demo_sessions SET status='expired', updated_at=? WHERE id=?",
@@ -679,6 +691,8 @@ class DemoService:
         )
         try:
             with self._global_semaphore:
+                if subject is not None and not Sprint39(self.database, self.clock).may_process(subject, gallery_item_id):
+                    raise InvalidInputError("Consent was withdrawn before provider dispatch")
                 if context_plan.request is not None:
                     provider_result = self.provider.edit_with_context(
                         source_path, provider_prompt, context_plan.request

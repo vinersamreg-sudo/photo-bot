@@ -241,7 +241,7 @@ class ReferralService:
                 user_id = uuid4().hex
                 connection.execute("INSERT INTO users(id,platform,platform_user_id,created_at) VALUES(?,'max',?,?)",
                                    (user_id, invitee_platform_user_id, now))
-                self.commerce.ensure_initial_grant(connection, user_id)
+                self.commerce.ensure_initial_grant(connection, user_id, new_user=True)
                 connection.execute("UPDATE referral_relationships SET invitee_user_id=?,registered_at=? WHERE id=?", (user_id, now, relationship_id))
                 self._grant_v2(connection, relationship_id, user_id, "invitee", "originals", 1)
             self._diagnostic(connection, invitee_platform_user_id, event_key, "accepted", f"v{version}_registration",

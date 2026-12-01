@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from app.sprint39 import active_doc, current as legal_current
+
 import hashlib
 import json
 import sqlite3
@@ -637,6 +639,7 @@ class PaymentService:
                 f"checkout-refresh:{previous.id}",
                 account_purchase=True,
                 product_code=previous.product_code,
+                _refresh_order_id=previous.id,
             )
         elif previous.purpose == "processing_request":
             if previous.version_id or not previous.pending_request_id:
@@ -647,6 +650,7 @@ class PaymentService:
                 f"checkout-refresh:{previous.id}",
                 pending_request_id=previous.pending_request_id,
                 product_code=previous.product_code,
+                _refresh_order_id=previous.id,
             )
         elif previous.purpose == "original_download":
             if previous.pending_request_id or not previous.version_id:
@@ -656,6 +660,7 @@ class PaymentService:
                 previous.version_id,
                 f"checkout-refresh:{previous.id}",
                 product_code=previous.product_code,
+                _refresh_order_id=previous.id,
             )
         else:
             raise PaymentError("Payment purpose is invalid")
@@ -687,6 +692,7 @@ class PaymentService:
         pending_request_id: str | None = None,
         account_purchase: bool = False,
         product_code: str = PRODUCT_CODE,
+        _refresh_order_id: str | None = None,
     ) -> PaymentOrder:
         """Create a package order; the selected version is context, not an unlock target."""
 
@@ -844,6 +850,18 @@ class PaymentService:
                         ),
                     )
                     receipt_id = uuid4().hex
+                    if _refresh_order_id:
+                        connection.execute("""INSERT INTO s39_checkout_terms(order_id,document_id,days)
+                           SELECT ?,t.document_id,t.days FROM s39_checkout_terms t JOIN payment_orders o
+                           ON o.id=t.order_id WHERE o.id=? AND o.user_id=?""", (order_id, _refresh_order_id, user_id))
+                    elif self.settings.legal_v2_enabled or self.settings.grant_terms_enabled:
+                        doc = active_doc(connection, "offer")
+                        subject = connection.execute("SELECT platform_user_id FROM users WHERE id=? AND platform='max'",
+                                                     (user_id,)).fetchone()
+                        if not doc or not subject or not legal_current(connection, subject[0], "offer"):
+                            raise PaymentError("Current separate offer acceptance is required")
+                        connection.execute("INSERT INTO s39_checkout_terms VALUES(?,?,?)",
+                                           (order_id, doc["id"], 365 if self.settings.grant_terms_enabled else 0))
                     connection.execute(
                         """INSERT INTO payment_receipts(
                                id,order_id,receipt_type,item_name,quantity,amount_minor,tax,
@@ -1344,6 +1362,9 @@ class PaymentService:
         self.preview_refund(order_id, amount_minor, safe_reason, idempotency_key)
         now = self.clock()
         with self.database.transaction() as connection:
+            if connection.execute("SELECT 1 FROM s39_case WHERE order_id=? AND status IN ('held','sent_to_provider','refunded')",
+                                  (order_id,)).fetchone():
+                raise PaymentError("This order uses the manual refund process")
             existing = connection.execute(
                 "SELECT * FROM refund_intents WHERE idempotency_key=?", (idempotency_key,)
             ).fetchone()
