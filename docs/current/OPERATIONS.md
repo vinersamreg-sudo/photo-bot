@@ -23,8 +23,9 @@ For any future retention execution, retain the independent journal outside
 the restored snapshot: hash-pinned export, source event evidence, exact
 relative private media paths and closed subject refs; never fabricate the
 event. Use the existing isolated RU restore with
-`RAVUNA_RETENTION_JOURNAL_REQUIRED=true`, `--retention-journal` and
-`--retention-journal-sha256` from the external current checkpoint.
+`RAVUNA_RETENTION_JOURNAL_REQUIRED=true`, `--retention-journal`,
+`--retention-journal-sha256`, and `--retention-journal-not-before` from the
+independently verified current checkpoint (not the archive time).
 It refuses to hand out a restored tree containing blocked SQLite rows or
 files and rejects absent, unchecked or malformed evidence. Until an actual
 redaction rehearsal and separate approval, keep destructive retention off.

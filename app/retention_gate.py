@@ -16,7 +16,7 @@ def _reject():
     raise RetentionRestoreBlocked("Restore blocked by the independent retention journal")
 
 
-def screen_restore(staged, journal, expected_sha):
+def screen_restore(staged, journal, expected_sha, *, not_before=None):
     """Verify before exposing staged files. This function never deletes or changes data."""
     if not expected_sha or not re.fullmatch(r"[a-f0-9]{64}", expected_sha) or journal is None or journal.is_symlink():
         _reject()
@@ -33,6 +33,10 @@ def screen_restore(staged, journal, expected_sha):
         upper = datetime.fromisoformat(payload["as_of"])
         if upper.tzinfo is None or not isinstance(payload["events"], list):
             _reject()
+        if not_before is not None:
+            checkpoint = datetime.fromisoformat(not_before)
+            if checkpoint.tzinfo is None or upper < checkpoint:
+                _reject()
         events = payload["events"]
         keys = set()
         with ReadOnlyDatabase(staged / "database" / "photo_bot.sqlite3").read() as c:

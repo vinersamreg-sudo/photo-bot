@@ -14,7 +14,8 @@ import httpx
 from app.commerce import CommerceService
 from app.config import Settings
 from app.database import Database
-from app.domain import DemoLimitError, InvalidInputError
+from app.domain import InvalidInputError
+from app.max_transport import MaxIncomingEvent
 from app.payments import PaymentError, build_payment_service
 from app.retention_gate import RetentionRestoreBlocked, screen_restore
 from app.robokassa import RobokassaError
@@ -260,9 +261,46 @@ class Sprint39Tests(TestCase):
         with self.assertRaises(RetentionRestoreBlocked):
             screen_restore(self.root, journal, "0" * 64)
         self.assertEqual(screen_restore(self.root, journal, digest)["events_checked"], 1)
+        with self.assertRaises(RetentionRestoreBlocked):
+            screen_restore(self.root, journal, digest, not_before=iso(self.time + timedelta(seconds=1)))
         path.write_bytes(b"synthetic-photo")
         with self.assertRaises(RetentionRestoreBlocked):
             screen_restore(self.root, journal, digest)
         event["paths"] = ["private_storage/users/fixture/../escape"]
         with self.assertRaises(RetentionRestoreBlocked):
             screen_restore(self.root, journal, manifest())
+
+    def test_admin_review_requires_the_exact_chat_and_owner(self):
+        from app.max_application import MaxApplication
+        o = self.checkout("owner-only")
+        self.pay_order(o)
+        case = self.case(o, "owner-only-case")
+        demo = Mock()
+        demo.clock = self.s.now
+        transport = Mock()
+        app = MaxApplication(replace(self.settings, purchase_support_enabled=True, purchase_admin_chat_id="-99",
+                                     max_owner_user_ids=("operator",)), self.db, demo, transport,
+                             payment_service=self.pay)
+        for i, subject, chat in ((1, "other", "-99"), (2, "operator", "-10"), (3, "operator", "-99")):
+            app.handle(MaxIncomingEvent("message_callback", f"admin:{i}", subject, chat, i,
+                                        callback_id=f"callback-{i}", callback_payload=f"s39a:review:{case}"))
+            self.assertEqual(self.s.history("first", o.public_token)[0]["status"], "review" if i == 3 else "new")
+
+    def test_quality_claim_may_be_approved_without_cancelling_unused_rights(self):
+        o = self.checkout("quality")
+        self.pay_order(o)
+        case = self.case(o, "quality-claim", reason="quality")
+        self.s.review(case, True)
+        self.assertEqual(self.s.approve(case, 0, 0, quality_minor=500), 500)
+        self.s.cancel_unsent_hold(case)
+        self.assertEqual(self.s.order("first", o.public_token)["refunded_amount_minor"], 0)
+        case = self.case(o, "quality-claim-2", reason="quality")
+        self.s.review(case, True)
+        self.s.approve(case, 0, 0, quality_minor=500)
+        provider_id = str(uuid4())
+        self.s.bind_provider(case, o.provider_invoice_id, provider_id)
+        with self.assertRaises(InvalidInputError):
+            self.s.cancel_unsent_hold(case)
+        self.s.reconcile(case, lambda _: (provider_id, "finished", 500))
+        order = self.s.order("first", o.public_token)
+        self.assertEqual((order["refunded_amount_minor"], order["available_credits"], order["orig_available"]), (500, 2, 1))

@@ -80,7 +80,7 @@ def main(argv=None):
     reg = commands.add_parser("register-document")
     for name in ("kind", "version", "sha256", "url"):
         reg.add_argument(name)
-    for name in ("approve", "decline", "bind-provider", "reconcile", "mark-npd", "case-show"):
+    for name in ("approve", "decline", "cancel-unsent", "bind-provider", "reconcile", "mark-npd", "case-show"):
         cmd = commands.add_parser(name)
         cmd.add_argument("case")
         if name == "approve":
@@ -98,6 +98,8 @@ def main(argv=None):
             cmd.add_argument("--replacement")
         if name == "decline":
             cmd.add_argument("--reason", choices=("already_delivered", "ineligible", "resolved_separately"), required=True)
+        if name == "cancel-unsent":
+            cmd.add_argument("--no-submission-verified", action="store_true", required=True)
         if name == "case-show":
             cmd.add_argument("--include-comment", action="store_true")
     commands.add_parser("send-due")
@@ -132,6 +134,8 @@ def main(argv=None):
             return 2
     elif a.command == "bind-provider":
         svc.bind_provider(a.case, a.invoice, a.request_id)
+    elif a.command == "cancel-unsent":
+        svc.cancel_unsent_hold(a.case)
     elif a.command == "reconcile":
         payment = build_payment_service(settings, db)
         provider = payment.provider

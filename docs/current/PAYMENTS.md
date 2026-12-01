@@ -135,6 +135,8 @@ contract. Never print canonical strings containing real passwords.
   match it in the provider cabinet before linking. The confirmed ID, amount
   and `finished` are all required before adjusting ledgers; ambiguity leaves
   the hold active. Do not retry a manual external submission blindly.
+  `cancel-unsent --no-submission-verified` is only for a case verified never
+  submitted in the cabinet. A lost or ambiguous response is not that proof.
 - A confirmed refund can still have outstanding fiscal work. Verify the
   correction in Robokassa's actual fiscal channel or [Мой налог](https://www.nalog.gov.ru/rn05/news/activities_fts/16644045/).
   For a partial refund record the corrected receipt on retained income; the

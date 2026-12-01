@@ -85,6 +85,8 @@ ORDERS = """
    EXISTS(SELECT 1 FROM s39_case x WHERE x.order_id=o.id AND x.status IN ('held','sent_to_provider')) AS held,
    (SELECT COALESCE(SUM(x.approved_minor),0) FROM s39_case x WHERE x.order_id=o.id AND
       x.status='refunded' AND x.decision_mode='units') AS unit_refunded_minor,
+   (SELECT COALESCE(SUM(x.approved_minor),0) FROM s39_case x WHERE x.order_id=o.id AND
+      x.status='refunded') AS tracked_refund_minor,
    u.platform_user_id AS subject
  FROM payment_orders o JOIN users u ON u.id=o.user_id AND u.platform='max'
  LEFT JOIN continuation_pack_grants g ON g.payment_order_id=o.id AND g.user_id=o.user_id
@@ -98,7 +100,7 @@ def eligible_quote(o):
     total = int(o["generation_credit_quantity"]) + int(o["unlock_entitlement_quantity"])
     unused = int(o["available_credits"]) + int(o["orig_available"])
     # Legacy adjustments don't prove cash/refund provenance; do not make a monetary estimate.
-    if o["refunded_amount_minor"] and not o["unit_refunded_minor"]:
+    if o["refunded_amount_minor"] != o["tracked_refund_minor"]:
         return None
     prior = int(o["refunded_credits"]) + int(o["orig_refunded"])
     return min(o["amount_minor"] - o["refunded_amount_minor"],
@@ -349,6 +351,18 @@ class Sprint39:
             c.execute("UPDATE s39_case SET provider_id=?,status='sent_to_provider',updated_at=? WHERE id=?",
                       (provider_id, now, case))
             c.execute("INSERT INTO s39_case_event(case_id,action,at) VALUES(?,'provider_linked',?)", (case, now))
+
+    def cancel_unsent_hold(self, case):
+        """Only after an operator has verified no submission in the provider cabinet."""
+        now = iso(self.now())
+        with self.db.transaction() as c:
+            row = c.execute("SELECT status,provider_id,subject FROM s39_case WHERE id=?", (case,)).fetchone()
+            if not row or row["status"] != "held" or row["provider_id"] is not None:
+                raise InvalidInputError("A linked or ambiguous refund must be reconciled with the provider")
+            c.execute("""UPDATE s39_case SET status='declined',updated_at=? WHERE id=?""", (now, case))
+            c.execute("INSERT INTO s39_case_event(case_id,action,at) VALUES(?,'confirmed_not_submitted',?)", (case, now))
+            queue(c, "decision:not-submitted:" + case, "customer", row["subject"], case,
+                  "Возврат не проводился. Удержание снято; права по этому пакету не списаны.", now)
 
     def reconcile(self, case, fetch_status):
         with self.db.read() as c:
