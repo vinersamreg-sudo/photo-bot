@@ -119,7 +119,9 @@ pending request; a previous or latest completed work is never used as fallback.
   opens the existing target-scoped package flow. Requests to remove unrelated
   text from the customer's source remain normal edits.
 - Every callback must produce visible feedback or a clear unavailable message.
-- The processing text is temporary. A finished watermarked preview is sent as a
+- The temporary processing message gives an estimate of 20–30 seconds and says
+  the result will arrive automatically in the same chat.
+  A finished watermarked preview is sent as a
   new native image message, adopted as the active UI message, and only then is
   the processing message deleted. Subsequent callback navigation continues
   edit-in-place. The result card leads with the original action, groups

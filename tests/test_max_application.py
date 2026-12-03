@@ -704,11 +704,12 @@ class MaxApplicationTests(TestCase):
         self.assertEqual(len(self.transport.image_edits), 0)
         active = self.app.ui.current("u1")
         processing_message_id = self.transport.messages[-1][4]
-        self.assertEqual(self.transport.messages[-1][1], PROCESSING_TEXT)
-        self.assertIn(
-            "Обрабатываю фотографию", self.transport.messages[-1][1]
+        self.assertEqual(
+            self.transport.messages[-1][1],
+            "⏳ Обрабатываю вашу фотографию…\n\n"
+            "Обычно результат готов за 20–30 секунд. "
+            "Готовое фото придёт сюда автоматически.",
         )
-        self.assertIn("около 1 минуты", self.transport.messages[-1][1])
         self.assertEqual(
             self.transport.deletes,
             [self.transport.messages[0][4], processing_message_id],
