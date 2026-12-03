@@ -120,7 +120,7 @@ pending request; a previous or latest completed work is never used as fallback.
   text from the customer's source remain normal edits.
 - Every callback must produce visible feedback or a clear unavailable message.
 - The temporary processing message gives an estimate of 20–30 seconds and says
-  the customer can leave the chat view while the server finishes the result.
+  the result will arrive automatically in the same chat.
   A finished watermarked preview is sent as a
   new native image message, adopted as the active UI message, and only then is
   the processing message deleted. Subsequent callback navigation continues

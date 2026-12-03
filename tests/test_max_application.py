@@ -708,7 +708,7 @@ class MaxApplicationTests(TestCase):
             self.transport.messages[-1][1],
             "⏳ Обрабатываю вашу фотографию…\n\n"
             "Обычно результат готов за 20–30 секунд. "
-            "Можете свернуть чат — готовое фото придёт сюда автоматически.",
+            "Готовое фото придёт сюда автоматически.",
         )
         self.assertEqual(
             self.transport.deletes,
