@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import tempfile
 import threading
@@ -10,10 +11,18 @@ import traceback
 
 SAMARA = timezone(timedelta(hours=4))
 STATUS = Path('/var/lib/ravuna-ru-recovery/attempt-status.json')
+CAPACITY_S3_STAGES = {
+    'get-bucket-versioning': 'capacity_versioning',
+    'list-multipart-uploads': 'capacity_multipart_inventory',
+    'list-objects-v2': 'capacity_object_inventory',
+}
 STAGES = {
     'configuration': 'проверка конфигурации',
     'lock': 'блокировка резервирования',
     'storage_preflight': 'предварительная проверка хранилища',
+    'capacity_versioning': 'проверка версионирования S3 (GetBucketVersioning)',
+    'capacity_multipart_inventory': 'поиск незавершённых загрузок S3 (ListMultipartUploads)',
+    'capacity_object_inventory': 'подсчёт занятости S3 (ListObjectsV2)',
     'rotation_journal': 'чтение журнала ротации',
     'timer_guard': 'подтверждение запуска таймером',
     'archive_create': 'создание зашифрованного архива',
@@ -42,6 +51,12 @@ REASONS = {
     'object_missing': 'Архив из журнала не найден в REG.Облаке',
     'access_denied': 'Хранилище отклонило доступ; проверьте права служебного профиля',
     'transport': 'Не завершён обмен с хранилищем; опубликованные копии сохранены',
+    'capacity_deadline': 'Исчерпан общий лимит времени запросов проверки ёмкости S3',
+    'capacity_request_timeout': 'Запрос проверки ёмкости S3 завершился по тайм-ауту',
+    'systemd_timeout': 'systemd остановил проверку по тайм-ауту службы',
+    'systemd_signal': 'Проверка прервана сигналом завершения процесса',
+    'systemd_oom_kill': 'Проверка остановлена из-за нехватки памяти',
+    'systemd_watchdog': 'Проверка остановлена watchdog systemd',
     'permissions': 'Система отклонила локальную файловую операцию; сохранённые копии не заменены',
     'unknown': 'Операция завершилась ошибкой; безопасный код и этап записаны в журнале',
 }
@@ -83,6 +98,11 @@ def safe_reason(exc, stage):
     if getattr(exc, 'kind', None) == 'duplicate_polling_instance':
         return 'lock'
     reason = getattr(exc, 'reason', None)
+    if stage in CAPACITY_S3_STAGES.values():
+        if reason == 'capacity_deadline':
+            return reason
+        if reason in {'connect_timeout', 'read_timeout', 'request_timeout', 'process_timeout'}:
+            return 'capacity_request_timeout'
     if reason == 'access_denied':
         return 'access_denied'
     if reason in {'quota', 'insufficient_capacity_or_balance', 'entity_too_large'}:
@@ -123,6 +143,9 @@ class Attempt:
                        'catalog_observed_at') if k in previous}
         self.value.update(version=1, command=command, started_at=start.isoformat(),
                           status='running', stage='configuration', reason='unknown')
+        invocation = os.environ.get('INVOCATION_ID', '') if command == 'capacity' else ''
+        if re.fullmatch(r'[0-9a-f]{32}', invocation):
+            self.value['invocation_id'] = invocation
         self.save()
 
     def save(self):
@@ -195,7 +218,7 @@ def failure_diagnostics(exc):
     return {'errno': getattr(exc, 'errno', None), 'code_location': location}
 
 
-def alert_context(command, now, path=None):
+def alert_context(command, now, path=None, *, interruption=None, invocation_id=None):
     path = Path(path) if path is not None else STATUS.with_name('attempt-' + command + '.json')
     value = read_status(path)
     if value.get('command') != command:
@@ -208,6 +231,13 @@ def alert_context(command, now, path=None):
         pass
     result = {'stage': value.get('stage', 'unknown'), 'reason': value.get('reason', 'unknown'),
               'current_failure': current, 'next_attempt_at': next_attempt(now, command)}
+    if command == 'capacity' and interruption is not None:
+        # A terminated process cannot finalize its receipt. Bind the last stage
+        # to the failed invocation, never to an earlier run of the timer.
+        same_run = (bool(re.fullmatch(r'[0-9a-f]{32}', invocation_id or ''))
+                    and value.get('invocation_id') == invocation_id)
+        result.update(stage=value.get('stage', 'unknown') if same_run else 'unknown',
+                      reason=interruption, current_failure=True)
     if not isinstance(result['stage'], str) or result['stage'] not in STAGES:
         result['stage'] = 'unknown'
     if not isinstance(result['reason'], str) or result['reason'] not in REASONS:
