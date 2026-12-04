@@ -21,7 +21,7 @@ from urllib.parse import urlsplit
 from app.backup import BackupError, BackupManager
 from app.database import CURRENT_SCHEMA_VERSION, ReadOnlyDatabase
 from app.max_transport import SingleInstanceLock, MaxTransportError
-from app.ru_backup_status import Attempt, failure_diagnostics
+from app.ru_backup_status import Attempt, CAPACITY_S3_STAGES, failure_diagnostics
 from app.payment_admin import payment_reconciliation_summary
 from app.recovery_retention import artifact
 from app.ru_quota_rotation import (OBJECT_CAP, PUBLICATION_CAP, PUBLICATION_QUOTA, QUOTA, READBACK,
@@ -140,14 +140,15 @@ class S3:
         self.bucket = bucket
         self.cli = ["aws", "--endpoint-url", endpoint, "--region", region, "--output", "json", "--no-cli-pager"]
 
-    def _run(self, *args, timeout=3600):
+    def _run(self, *args, timeout=3600, single_request=False):
         verb = next((x for x in args if x in {"put-object", "get-object", "head-object",
                                               "delete-object", "list-objects-v2", "get-bucket-versioning"}), "other")
         started = time.monotonic()
         try:
             options = {}
-            if getattr(self, "watchdog_range_retry", False) and verb == "get-object" and "--range" in args:
-                # One CLI request per attempt; the watchdog owns the single retry.
+            if single_request or (getattr(self, "watchdog_range_retry", False)
+                                  and verb == "get-object" and "--range" in args):
+                # The caller owns the retry; never nest AWS CLI retries here.
                 options["env"] = {**os.environ, "AWS_MAX_ATTEMPTS": "1"}
             result = subprocess.run([*self.cli, *args], capture_output=True, timeout=timeout, check=False, **options)
         except subprocess.TimeoutExpired:
@@ -526,6 +527,64 @@ class QuotaS3(S3):
                 raise BackupError("Quota recovery retirement was not confirmed")
 
 
+class CapacityS3(QuotaS3):
+    """Only the capacity probe uses this deadline and shared retry allowance."""
+
+    BUDGET_SECONDS = 72
+    REQUEST_SECONDS = 22
+    TRANSIENT = WATCHDOG_RANGE_TRANSIENT | {"endpoint_unreachable", "rate_limited", "upstream_5xx"}
+
+    def __init__(self, endpoint, bucket, region, started):
+        super().__init__(endpoint, bucket, region)
+        self.deadline = started + self.BUDGET_SECONDS
+        self.retry_available = True
+        self.cli[self.cli.index("--cli-connect-timeout")+1] = "5"
+        self.cli[self.cli.index("--cli-read-timeout")+1] = "15"
+
+    def _profile_api(self, role, *args, timeout=3600):
+        if role != "reader" or args[0] not in CAPACITY_S3_STAGES:
+            raise BackupError("Capacity probe permits only read-only S3 inventory")
+        return super()._profile_api(role, *args, "--no-paginate", timeout=timeout)
+
+    def _list(self, prefix=""):
+        objects, tokens, cursor = [], set(), ()
+        while True:
+            page = self._profile_api("reader", "list-objects-v2", "--bucket", self.bucket,
+                                     "--prefix", prefix, *cursor)
+            objects.extend(page.get("Contents", ()))
+            if not page.get("IsTruncated"):
+                return objects
+            token = page.get("NextContinuationToken")
+            if not isinstance(token, str) or not token or token in tokens:
+                raise BackupError("Incomplete S3 object inventory")
+            tokens.add(token)
+            cursor = ("--continuation-token", token)
+
+    def _run(self, *args, timeout=3600):
+        operation = args[3]  # --profile NAME s3api OPERATION
+        self.attempt.enter(CAPACITY_S3_STAGES[operation])
+        for number in (1, 2):
+            if self.deadline - time.monotonic() <= 0:
+                raise S3RequestError("capacity_deadline")
+            print(json.dumps({"capacity_s3_request": operation, "attempt": number}), flush=True)
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise S3RequestError("capacity_deadline")
+            try:
+                result = super()._run(*args, timeout=min(timeout, self.REQUEST_SECONDS, remaining),
+                                      single_request=True)
+            except S3RequestError as exc:
+                if self.deadline - time.monotonic() <= 0:
+                    raise S3RequestError("capacity_deadline") from None
+                if not self.retry_available or exc.reason not in self.TRANSIENT:
+                    raise
+                self.retry_available = False
+            else:
+                if self.deadline - time.monotonic() <= 0:
+                    raise S3RequestError("capacity_deadline")
+                return result
+
+
 def _catalog(value):
     if not isinstance(value, dict) or set(value) != {"points", "scheduled_day"}:
         raise BackupError("Invalid recovery catalog")
@@ -734,6 +793,7 @@ def capacity_exit(used, quota_bytes=QUOTA):
 def main(argv=None):
     # Capture service entry before any S3 request, lock or scratch I/O.
     start = _utcnow()
+    monotonic_start = time.monotonic()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", choices=("export", "restore", "daily", "watchdog", "capacity", "seed-quota-catalog"))
     parser.add_argument("--root", type=Path, required=True)
@@ -793,7 +853,13 @@ def main(argv=None):
                                                capture_output=True, text=True, timeout=5, check=True).stdout.split()
                 if set(scratch_types) != {"fuse.gocryptfs"}:
                     raise BackupError("Quota restore scratch must be on the dedicated encrypted mount")
-            store = (QuotaS3 if quota else S3)(args.endpoint or "", args.bucket or "", args.region or "")
+            s3_args = (args.endpoint or "", args.bucket or "", args.region or "")
+            if args.command == "capacity":
+                if not quota:
+                    raise BackupError("Capacity probe requires quota mode")
+                store = CapacityS3(*s3_args, started=monotonic_start)
+            else:
+                store = (QuotaS3 if quota else S3)(*s3_args)
             store.attempt = attempt
             if quota:
                 store.watchdog_range_retry = args.command == "watchdog"
@@ -808,16 +874,14 @@ def main(argv=None):
                 with tempfile.TemporaryDirectory(dir=scratch) as work:
                     work = Path(work)
                     if args.command == "capacity":
-                        if not quota:
-                            raise BackupError("Capacity probe requires quota mode")
                         if store._uploads():
                             raise BackupError("Incomplete uploads prevent exact capacity assessment")
                         used = store.usage()
                         level = capacity_exit(used, budget)
+                        attempt.finish()
                         print(json.dumps({"status": "WARNING" if level else "PASS",
                                           "used_bytes": used, "quota_bytes": budget,
-                                          "free_bytes": budget-used, "warning_percent": level}))
-                        attempt.finish()
+                                          "free_bytes": budget-used, "warning_percent": level}), flush=True)
                         return level
                     elif args.command == "seed-quota-catalog":
                         if not quota or not args.verified_bootstrap:

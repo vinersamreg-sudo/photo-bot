@@ -293,6 +293,12 @@ do not manually remove objects or switch back to a delete-first policy.
 The primary slot is 03:00 Europe/Samara, the catch-up slot 04:30, and the
 freshness watchdog runs at 06:05. A successfully covered day is not backed up
 a second time by the catch-up. Capacity alarms use a conservative decimal 20 GB ceiling.
+The separate read-only capacity probe at 07:15 and 19:15 Samara has a 72-second
+shared S3 deadline, one transient retry total and an unchanged 90-second unit
+timeout. It records each request before execution. If systemd terminates the
+probe, the alert uses the manager's reason and the last stage from the same
+invocation; prior runs cannot supply that stage. This does not retry or change
+the nightly backup, rotation or watchdog.
 
 Timer provenance checks the expected triggering unit and fresh evidence from
 the timer itself. On systemd 255 the trigger timestamp in the service environment

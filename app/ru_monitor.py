@@ -87,7 +87,14 @@ def alert_event(unit, outbox, *, status_path=None):
     kind = ALERTS[unit]
     now = datetime.now(timezone.utc)
     command = RECOVERY_COMMANDS.get(unit)
-    recovery = alert_context(command, now, status_path) if command else None
+    interruption = None
+    if command == 'capacity' and os.environ.get('MONITOR_UNIT') == unit:
+        interruption = {'timeout': 'systemd_timeout', 'signal': 'systemd_signal',
+                        'core-dump': 'systemd_signal', 'oom-kill': 'systemd_oom_kill',
+                        'watchdog': 'systemd_watchdog'}.get(os.environ.get('MONITOR_SERVICE_RESULT'))
+    recovery = (alert_context(command, now, status_path, interruption=interruption,
+                              invocation_id=os.environ.get('MONITOR_INVOCATION_ID'))
+                if command else None)
     if recovery and not recovery['current_failure']:
         recovery.update(stage='unknown', reason='unknown')
     if recovery and recovery['current_failure']:
