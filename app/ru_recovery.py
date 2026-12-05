@@ -210,7 +210,8 @@ class S3:
             elif http_status is None and signature == "tls_validation_failed":
                 reason = signature
             print(json.dumps({"s3_operation": verb, "failure_class": reason, "http_status": http_status,
-                              "cli_exit": result.returncode, "transport_signature": signature, "s3_error_code": code,
+                              "cli_exit": result.returncode, "transport_signature": signature,
+                              **({"s3_error_code": code} if code else {}),
                               "elapsed_seconds": round(time.monotonic() - started, 2)}), flush=True)
             raise S3RequestError(reason, http_status=http_status, s3_code=code)
         return result.stdout
