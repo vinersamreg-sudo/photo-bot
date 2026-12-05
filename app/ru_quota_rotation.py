@@ -158,7 +158,8 @@ def rotate(store, work, create_archive, verify_local, verify_remote, now, schedu
     return finish_pending(scheduled_day)
 
 
-def publish_then_retire(store, work, create_archive, verify_local, verify_remote, now, scheduled_day=None):
+def publish_then_retire(store, work, create_archive, verify_local, verify_remote, now,
+                        scheduled_day=None, *, checkpoints=None):
     """Never retire first, even after a crash, upload failure or quota error.
 
     The existing process lock and immutable content keys are mandatory. The
@@ -196,6 +197,8 @@ def publish_then_retire(store, work, create_archive, verify_local, verify_remote
 
     survivors()
     store.prepare_uploads(catalog)
+    if checkpoints:
+        checkpoints.cleanup(catalog["pending"])
     if catalog["retiring"]:
         retire()
         if not scheduled_day or catalog["scheduled_day"] == scheduled_day:
@@ -205,17 +208,21 @@ def publish_then_retire(store, work, create_archive, verify_local, verify_remote
     if pending and "pending_day" not in catalog:
         raise BackupError("Unrecognized pending publication")
     if pending is None or store.find(pending) is None:
-        archive = create_archive()
-        info = artifact(archive)
-        pending = {"name": archive.name, "sha256": info["sha256"], "size": info["size_bytes"],
-                   "verified_at": now().isoformat()}
-        _check_point(pending)
-        if any(p["sha256"] == pending["sha256"] for p in points) or store.find(pending):
-            raise BackupError("Candidate is not a new archive")
-        if store.usage() + pending["size"] + RESERVE > PUBLICATION_QUOTA:
-            raise RecoveryCapacityHold("Not enough space for a third archive; both copies preserved")
-        verify_local(archive, pending["sha256"])
-        commit(pending=pending, pending_day=scheduled_day)
+        archive = checkpoints.source(pending) if checkpoints and pending else None
+        if archive is None:
+            archive = create_archive()
+            info = artifact(archive)
+            pending = {"name": archive.name, "sha256": info["sha256"], "size": info["size_bytes"],
+                       "verified_at": now().isoformat()}
+            _check_point(pending)
+            if any(p["sha256"] == pending["sha256"] for p in points) or store.find(pending):
+                raise BackupError("Candidate is not a new archive")
+            if store.usage() + pending["size"] + RESERVE > PUBLICATION_QUOTA:
+                raise RecoveryCapacityHold("Not enough space for a third archive; both copies preserved")
+            verify_local(archive, pending["sha256"])
+            if checkpoints:
+                archive = checkpoints.preserve(pending, archive)
+            commit(pending=pending, pending_day=scheduled_day)
         store.upload(pending, archive)
 
     dest = work / "readback" / pending["name"]
@@ -234,4 +241,6 @@ def publish_then_retire(store, work, create_archive, verify_local, verify_remote
     commit(points=[fresh, points[0]], retiring=points[1], pending=None,
            scheduled_day=day or catalog["scheduled_day"])
     retire()
+    if checkpoints:
+        checkpoints.cleanup()
     return {"verified_points": 2, "scheduled_day": day if day == scheduled_day else None}
