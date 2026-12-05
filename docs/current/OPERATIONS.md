@@ -290,6 +290,16 @@ full restore, and independent confirmation of the new catalog can the
 single rotator remove the recorded oldest archive. A failed upload or restore
 cannot trigger early deletion. An interrupted cleanup resumes from the journal;
 do not manually remove objects or switch back to a delete-first policy.
+The daily rotator keeps the pending encrypted candidate and transfer receipts
+on the mounted encrypted scratch volume. It reconciles one journal-owned
+multipart session with `ListParts` and skips only parts whose size and ETag
+match a receipt for that session and archive. Readback keeps verified ranges
+by ciphertext digest and remote identity; altered ranges are downloaded again,
+and mismatched objects or final checksums cannot reach publication. Each
+transient part/range error gets one retry within the shared 130-minute transfer
+deadline, leaving time for independent full restore. A restart can reuse the
+same checkpoints. After the catalog advances, the rotator removes only its own
+obsolete local checkpoint folders. TLS, quota and rotation guards are unchanged.
 The primary slot is 03:00 Europe/Samara, the catch-up slot 04:30, and the
 freshness watchdog runs at 06:05. A successfully covered day is not backed up
 a second time by the catch-up. Capacity alarms use a conservative decimal 20 GB ceiling.

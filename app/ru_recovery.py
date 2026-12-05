@@ -26,6 +26,7 @@ from app.payment_admin import payment_reconciliation_summary
 from app.recovery_retention import artifact
 from app.ru_quota_rotation import (OBJECT_CAP, PUBLICATION_CAP, PUBLICATION_QUOTA, QUOTA, READBACK,
                                    object_key, publish_then_retire, quota_catalog, rotate)
+from app.ru_resumable import ResumableTransfer
 
 SAMARA = timezone(timedelta(hours=4))
 SLOTS = ("a", "b", "c")
@@ -49,9 +50,10 @@ WATCHDOG_RANGE_TRANSIENT = frozenset({
 
 
 class S3RequestError(BackupError):
-    def __init__(self, reason):
+    def __init__(self, reason, *, http_status=None, s3_code=None):
         super().__init__("Independent S3 operation failed")
         self.reason = reason
+        self.http_status, self.s3_code = http_status, s3_code
 
 
 def _utcnow():
@@ -142,7 +144,9 @@ class S3:
 
     def _run(self, *args, timeout=3600, single_request=False):
         verb = next((x for x in args if x in {"put-object", "get-object", "head-object",
-                                              "delete-object", "list-objects-v2", "get-bucket-versioning"}), "other")
+                                              "delete-object", "list-objects-v2", "get-bucket-versioning",
+                                              "upload-part", "list-parts", "list-multipart-uploads",
+                                              "create-multipart-upload", "complete-multipart-upload"}), "other")
         started = time.monotonic()
         try:
             options = {}
@@ -160,6 +164,12 @@ class S3:
             detail = result.stderr.lower()
             status = re.search(rb"an error occurred \(([1-5][0-9]{2})\)", detail)
             http_status = int(status[1]) if status else None
+            code_match = re.search(rb"an error occurred \(([a-z][a-z0-9]{0,40})\)", detail)
+            codes = {"accessdenied", "invalidaccesskeyid", "invalidpart", "nosuchupload",
+                     "preconditionfailed", "slowdown", "requesttimeout", "quotaexceeded",
+                     "storagequotaexceeded", "insufficientstorage", "internalerror", "serviceunavailable"}
+            code = code_match[1].decode("ascii") if code_match else None
+            code = code if code in codes else None
             signatures = (
                 (b"remote end closed connection without response", "remote_disconnected"),
                 (b"eof occurred in violation of protocol", "tls_unexpected_eof"),
@@ -176,7 +186,6 @@ class S3:
                 (b"accessdenied", "access_denied"), (b"forbidden", "access_denied"),
                 (b"entitytoolarge", "entity_too_large"), (b"request entity too large", "entity_too_large"),
                 (b"preconditionfailed", "precondition_failed"), (b"slowdown", "rate_limited"),
-                (b"quota", "quota"), (b"insufficient", "insufficient_capacity_or_balance"),
                 (b"invalidrequest", "invalid_request"), (b"requesttimeout", "request_timeout"),
                 (b"requesttimetooskewed", "clock_skew"), (b"signaturedoesnotmatch", "signature"),
                 (b"connection was closed", "connection_closed"),
@@ -194,10 +203,17 @@ class S3:
                                       else "invalid_request" if http_status else "unclassified")
             reason = next((label for fragment, label in hints if fragment in detail), fallback)
             signature = next((label for fragment, label in signatures if fragment in detail), None)
+            if code in {"quotaexceeded", "storagequotaexceeded"}:
+                reason = "quota"
+            elif code == "insufficientstorage":
+                reason = "insufficient_capacity_or_balance"
+            elif http_status is None and signature == "tls_validation_failed":
+                reason = signature
             print(json.dumps({"s3_operation": verb, "failure_class": reason, "http_status": http_status,
                               "cli_exit": result.returncode, "transport_signature": signature,
+                              **({"s3_error_code": code} if code else {}),
                               "elapsed_seconds": round(time.monotonic() - started, 2)}), flush=True)
-            raise S3RequestError(reason)
+            raise S3RequestError(reason, http_status=http_status, s3_code=code)
         return result.stdout
 
     def _api(self, *args):
@@ -287,6 +303,10 @@ class QuotaS3(S3):
         profile = os.environ.get(f"RAVUNA_RU_S3_{role.upper()}_PROFILE")
         if not profile:
             raise BackupError("Explicit recovery S3 profile missing")
+        transfer = getattr(self, "transfer", None)
+        if transfer and (args[0] in {"upload-part", "list-parts", "create-multipart-upload",
+                                     "complete-multipart-upload"} or "--range" in args):
+            timeout = min(timeout, transfer.remaining())
         raw = self._run("--profile", profile, "s3api", *args, timeout=timeout)
         return json.loads(raw) if raw.strip() else {}
 
@@ -312,6 +332,9 @@ class QuotaS3(S3):
         if not uploads:
             return
         pending = catalog["pending"]
+        transfer = getattr(self, "transfer", None)
+        if transfer and transfer.owns_upload(pending, uploads) and not self.find(pending):
+            return
         if not pending or any(u.get("Key") != object_key(pending) or not u.get("UploadId") for u in uploads):
             raise BackupError("Unowned multipart upload; refusing rotation")
         # Invoked under the rotation lock after checking every published point.
@@ -370,6 +393,9 @@ class QuotaS3(S3):
             raise BackupError("Quota recovery object is missing")
         if getattr(self, 'attempt', None):
             self.attempt.enter('s3_readback')
+        transfer = getattr(self, "transfer", None)
+        if transfer:
+            return transfer.download(self, point, path)
         if point["size"] > 64 * 1024**2:
             # Bound each connection and disk use. A stalled single multi-GB GET
             # otherwise holds the restore hostage despite a healthy object.
@@ -420,6 +446,9 @@ class QuotaS3(S3):
 
     def upload(self, point, path):
         if point["size"] > QUOTA_UPLOAD_PART:
+            transfer = getattr(self, "transfer", None)
+            if transfer:
+                return transfer.upload(self, point, path)
             return self._upload_parts(point, path)
         # A failed response does not prove that S3 did not commit the upload.
         # Retry only the same conditional PUT, never a second retirement.
@@ -866,6 +895,11 @@ def main(argv=None):
             if attempt:
                 attempt.enter('lock')
             with SingleInstanceLock(scratch / "ru-recovery.lock"):
+                checkpoints = None
+                if publish_first and args.command == "daily":
+                    checkpoints = ResumableTransfer(scratch, monotonic_start, upload_chunk=QUOTA_UPLOAD_PART,
+                                                   read_chunk=QUOTA_READ_CHUNK)
+                    store.transfer = checkpoints
                 if attempt:
                     attempt.enter('storage_preflight')
                 store.ensure_bounded()
@@ -932,7 +966,7 @@ def main(argv=None):
                                 params = (store, work, create, lambda *a: validate("local", *a),
                                           lambda *a: validate("s3-reader", *a), _utcnow, scheduled)
                                 if publish_first:
-                                    return publish_then_retire(*params)
+                                    return publish_then_retire(*params, checkpoints=checkpoints)
                                 return rotate(*params, allow_reduced_redundancy=reduced)
                             result = scheduled_quota_run(store, work, run, args.scheduled, start, attempt)
                         else:
