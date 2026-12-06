@@ -141,11 +141,12 @@ and are never resent blindly.
 See [UX](UX.md), [Payments](PAYMENTS.md), [Production](PRODUCTION.md) and
 [Security](SECURITY.md).
 
-## Prepared RU migration (not deployed)
+## Active RU topology
 
-The target is an independent Russian Ravuna core (MAX, SQLite, private media,
-gallery and Robokassa), an independent RU recovery store, and an isolated
-Hetzner AI worker. See [the migration runbook](RU_MIGRATION.md). The new
-webhook shares the polling instance lock and application. The opt-in mTLS
-provider boundary ships only with a mock upstream. Neither changes the deployed
-polling configuration or activates a foreign photo route.
+The Ravuna core (MAX polling, SQLite, private media, gallery and active payment
+intake) runs on VDSina and uses an independent Russian recovery store. Hetzner
+provides a private mTLS AI gateway and the legacy public payment forwarding edge;
+it is not a fallback writer. The MAX webhook remains an alternative transport
+that shares the polling instance lock; its presence in code does not mean it is
+the active transport. See [Production](PRODUCTION.md) for the observed route
+and [the historical cutover runbook](RU_MIGRATION.md) for migration context.
