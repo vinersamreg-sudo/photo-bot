@@ -124,16 +124,18 @@ class VideoFlow:
             with self.app.database.read() as con:
                 choices = con.execute("""SELECT v.id,i.title FROM gallery_versions v JOIN gallery_items i
                     ON i.id=v.gallery_item_id WHERE i.user_id=? AND i.deleted=0
-                    AND v.preview_watermarked_path IS NOT NULL ORDER BY v.created_at DESC LIMIT 5""",
+                    AND v.unlock_status='unlocked' AND v.original_path IS NOT NULL
+                    ORDER BY v.created_at DESC LIMIT 5""",
                     (dialog.user_id,)).fetchall()
             buttons = tuple(Button((row["title"] or "Работа")[:45], "video:work:" + row["id"])
                             for row in choices)
-            self.send(actor, "Прикрепите одно фото или выберите работу из списка.", buttons, "source",
+            self.send(actor, "Прикрепите одно фото или выберите работу с уже открытым оригиналом.", buttons, "source",
                       {**context, "terms": TERMS_VERSION, "agreed": self.jobs.clock().isoformat()})
         elif action.startswith("video:work:") and current_step == "video_source":
             with self.app.database.read() as con:
-                row = con.execute("""SELECT v.preview_watermarked_path FROM gallery_versions v JOIN gallery_items i
-                    ON i.id=v.gallery_item_id WHERE v.id=? AND i.user_id=? AND i.deleted=0""",
+                row = con.execute("""SELECT v.original_path FROM gallery_versions v JOIN gallery_items i
+                    ON i.id=v.gallery_item_id WHERE v.id=? AND i.user_id=? AND i.deleted=0
+                    AND v.unlock_status='unlocked'""",
                     (action.rsplit(":", 1)[-1], dialog.user_id)).fetchone()
             if not row or not row[0]:
                 raise ValueError("Gallery work unavailable")

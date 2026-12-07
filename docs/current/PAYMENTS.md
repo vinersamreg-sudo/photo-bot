@@ -23,6 +23,7 @@ or Google approval is implied. Interrupted generation/delivery is held for
 review; `python -m app.video_operator` can reconcile an existing local MP4 or
 record a refund already confirmed by the payment provider in the sandbox.
 The result has no Ravuna overlay; the provider's embedded SynthID is preserved.
+Video can reuse only unlocked gallery originals, without consuming another right.
 The sandbox reads the separately staged, rights-cleared demo MP4s from
 `data/video-demo`; no demo assets are deployed by this draft.
 
