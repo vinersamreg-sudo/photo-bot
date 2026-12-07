@@ -20,10 +20,27 @@ Its 149 ₽ invoice uses the shared invoice allocator, a separate video_jobs
 table and signed ResultURL; it never grants or consumes photo credits.
 The provider switch and budget default to off/zero. No production deployment
 or Google approval is implied. Interrupted generation/delivery is held for
-review; `python -m app.video_operator` can reconcile an existing local MP4 or
+review; `python -m app.video_operator` can re-export an already received local
+MP4 without calling Gemini again, or
 record a refund already confirmed by the payment provider in the sandbox.
-The result has no Ravuna overlay; the provider's embedded SynthID is preserved.
+The result has no Ravuna overlay; the exporter does not attempt to remove SynthID.
 Video can reuse only unlocked gallery originals, without consuming another right.
+The versioned profile selects duration, the receipt item, the expense reserve
+and export limits; the price is always 149 ₽. Default and Wildberries orders
+are 6 seconds at 720×1280 (9:16); Wildberries exports at 25 fps and at most
+50 MB. Ozon video covers use 8 seconds, no padding, and at most 20 MB.
+Use 900×1200 (3:4) by default; 1080×1080 (1:1) is only for a category where
+the seller cabinet confirms square video covers.
+Gemini receives 720p vertical input parameters for all profiles; Ozon output
+is cropped and scaled locally. The source shot should keep the product centered
+and be intelligible without audio. Modes: music, natural sounds, Russian
+voice-over (short text, numbers in words), and no sound.
+`ffmpeg` and `ffprobe` on PATH are required for new checkouts; sounding results
+need audible AAC, and silent results have no audio track. At Standard Omni 1.2
+pricing, video output costs about $0.417 for 6s or $0.556 for 8s, before
+input/thinking. There is no separate published price for its embedded audio.
+The worker reserves $0.60 / $0.80 respectively, so an Ozon sandbox checkout
+needs a daily budget of at least $0.80.
 The sandbox reads the separately staged, rights-cleared demo MP4s from
 `data/video-demo`; no demo assets are deployed by this draft.
 

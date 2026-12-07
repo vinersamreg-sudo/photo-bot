@@ -11,9 +11,10 @@ from typing import Protocol
 
 import httpx
 
+from app.video_profiles import DEFAULT_PROFILE, PROFILES, VideoProfile
+
 
 MODEL = "gemini-omni-1.2-flash"
-RESERVE_MICROS = 600_000  # 6s at $12/M video tokens, plus headroom.
 MAX_VIDEO_BYTES = 24 * 1024 * 1024
 
 
@@ -34,7 +35,7 @@ class VideoResult:
 
 
 class VideoProvider(Protocol):
-    def generate(self, source: Path, prompt: str) -> VideoResult: ...
+    def generate(self, source: Path, prompt: str, profile: VideoProfile) -> VideoResult: ...
 
 
 def metered_cost(usage: dict[str, int]) -> int | None:
@@ -44,7 +45,8 @@ def metered_cost(usage: dict[str, int]) -> int | None:
     inputs, video, thought = (usage[name] for name in fields)
     if video < 1:
         return None
-    # One requested video output only. Think tokens are reported separately.
+    # Native audio arrived in the video output, with no separate charge in
+    # Omni pricing. Do not separately estimate or discount the soundtrack.
     return int((Decimal(inputs) * Decimal("1.5") + video * 12 + thought * 9)
                .to_integral_value(rounding="ROUND_UP"))
 
@@ -56,7 +58,7 @@ class GeminiOmni:
         self._key = key
         self._client = client
 
-    def generate(self, source: Path, prompt: str) -> VideoResult:
+    def generate(self, source: Path, prompt: str, profile: VideoProfile = PROFILES[DEFAULT_PROFILE]) -> VideoResult:
         try:
             image = base64.b64encode(source.read_bytes()).decode("ascii")
         except OSError:
@@ -65,8 +67,8 @@ class GeminiOmni:
             "model": MODEL, "store": False,
             "input": [{"type": "image", "mime_type": "image/jpeg", "data": image},
                       {"type": "text", "text": prompt}],
-            "response_format": {"type": "video", "aspect_ratio": "9:16", "resolution": "720p",
-                                "duration": "6s"},
+            "response_format": {"type": "video", "aspect_ratio": profile.request_ratio,
+                                "resolution": profile.request_resolution, "duration": f"{profile.seconds}s"},
         }
         client = self._client or httpx.Client(
             timeout=httpx.Timeout(300.0, connect=10.0), follow_redirects=False,
@@ -101,12 +103,18 @@ class GeminiOmni:
             mp4 = base64.b64decode(video_parts[0]["data"], validate=True)
             if not (16 <= len(mp4) <= MAX_VIDEO_BYTES and mp4[4:8] == b"ftyp"):
                 raise VideoProviderError("invalid_video", unknown=True)
+            reported = result.get("usage") or {}
             usage = {
-                name: tokens for name, tokens in (result.get("usage") or {}).items()
+                name: tokens for name, tokens in reported.items()
                 if name in {"total_input_tokens", "total_output_tokens", "total_thought_tokens"}
                 and type(tokens) is int and tokens >= 0
             }
-            return VideoResult(mp4, usage, metered_cost(usage), round((time.monotonic() - started)*1000))
+            breakdown = reported.get("output_tokens_by_modality", [])
+            video_only = (isinstance(breakdown, list) and all(
+                isinstance(item, dict) and str(item.get("modality", "")).lower() == "video"
+                for item in breakdown))
+            return VideoResult(mp4, usage, metered_cost(usage) if video_only else None,
+                               round((time.monotonic() - started)*1000))
         except httpx.TimeoutException:
             raise VideoProviderError("provider_timeout", unknown=True) from None
         except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):

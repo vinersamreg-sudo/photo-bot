@@ -11,12 +11,14 @@ from app.max_adapter import Button
 from app.max_ui_shell import parse_versioned_action
 from app.max_transport import MaxTransportError
 from app.video_orders import KINDS, MAX_INPUT_BYTES, TERMS_VERSION
+from app.video_profiles import (AUDIO_LABELS, DEFAULT_PROFILE, PROFILE_CHOICES, PROFILES,
+                                validate_audio, voice_limit)
 from app.video_provider import GeminiOmni
 
 LOG = logging.getLogger(__name__)
 BACK = Button("← В главное меню", "nav:back:main")
 DEMO_NAME = {"archive": "archive", "together": "couple", "card": "new-year",
-             "shoot": "photoshoot", "product": "marketplace", "ad": "coffee"}
+             "shoot": "photoshoot", "wb": "marketplace", "ozon": "marketplace", "ad": "coffee"}
 
 
 class VideoFlow:
@@ -69,7 +71,16 @@ class VideoFlow:
                 self._brief(actor, current.context, key)
                 return True
             if current.screen == "video_brief" and text and not event.image_url:
-                self._checkout(actor, dialog, current.context, text)
+                self._sound(actor, current.context, text)
+                return True
+            if current.screen == "video_voice" and text and not event.image_url:
+                context = current.context
+                try:
+                    validate_audio(PROFILES[context["profile"]], "voice", text)
+                except ValueError:
+                    self._voice(actor, context, retry=True)
+                    return True
+                self._checkout(actor, dialog, context, "voice", text)
                 return True
             if current.screen in {"video_source", "video_brief"}:
                 hint = ("Прикрепите одно фото или выберите работу кнопкой."
@@ -85,7 +96,7 @@ class VideoFlow:
         current_step = current.screen if current else ""
         context = current.context if current else {}
         if action == "video:menu":
-            self.send(actor, "🎬 Создать видео · 149 ₽\n6 секунд · 720p · 9:16 · MP4",
+            self.send(actor, "🎬 Создать видео · 149 ₽\nMP4 · 6 секунд, для Ozon — 8 секунд",
                       (*[Button(title, "video:kind:" + code) for code, (title, _) in KINDS.items()],
                        Button("Мои заказы видео", "video:orders")),
                       "menu")
@@ -96,28 +107,26 @@ class VideoFlow:
                        ORDER BY created_at DESC LIMIT 5""", (dialog.user_id,),
                 ).fetchall()
             self.send(actor, "Последние заказы видео" if orders else "У вас пока нет заказов на видео.",
-                      tuple(Button(KINDS[row["kind"]][0] + " · " + row["created_at"][:10],
+                      tuple(Button((KINDS.get(row["kind"], ("Видео для маркетплейса",))[0])
+                                   + " · " + row["created_at"][:10],
                                    "video:status:" + row["token"]) for row in orders),
                       "orders")
         elif action.startswith("video:kind:") and current_step == "video_menu":
             kind = action.rsplit(":", 1)[-1]
             if kind not in KINDS:
                 return True
-            title, desc = KINDS[kind]
-            media_root = self.app.settings.data_dir / "video-demo"
-            demo = media_root / (DEMO_NAME[kind] + "-demo.mp4")
-            if (not media_root.is_symlink() and demo.is_file() and not demo.is_symlink()
-                    and demo.resolve().parent == media_root.resolve()):
-                try:
-                    self.app.transport.send_video_file_once(actor, demo, "Синтетический пример Ravuna")
-                except MaxTransportError:
-                    LOG.info("Video demo temporarily unavailable")
-            self.send(actor, f"{title}\n\n{desc}\n\n"
-                      "В тестовой среде используйте синтетическое фото без реальных людей. "
-                      "Подтвердите, что вам 18+, у вас есть права на исходник и вы разрешаете "
-                      "передачу этого синтетического исходника Google для создания видео.",
-                      (Button("Подтверждаю · выбрать фото", "video:agree"),),
-                      "agree", {"kind": kind})
+            if kind == "ozon":
+                self.send(actor, "Формат видеообложки Ozon · 8 секунд · до 20 МБ.\n"
+                          "Выберите 1:1, только если кабинет продавца подтверждает его для вашей категории.",
+                          tuple(Button(PROFILES[p].ratio, "video:profile:" + p)
+                                for p in PROFILE_CHOICES[kind]), "profile", {"kind": kind})
+            else:
+                self._profile(actor, kind, PROFILE_CHOICES.get(kind, (DEFAULT_PROFILE,))[0])
+        elif action.startswith("video:profile:") and current_step == "video_profile":
+            profile = action.rsplit(":", 1)[-1]
+            kind = context.get("kind")
+            if profile in PROFILE_CHOICES.get(kind, ()):
+                self._profile(actor, kind, profile)
         elif action == "video:agree" and current_step == "video_agree":
             if not dialog.user_id or context.get("kind") not in KINDS:
                 return True
@@ -141,7 +150,15 @@ class VideoFlow:
                 raise ValueError("Gallery work unavailable")
             self._brief(actor, context, self.jobs.save_source(Path(row[0])))
         elif action == "video:preset" and current_step == "video_brief":
-            self._checkout(actor, dialog, context, KINDS[context["kind"]][1])
+            self._sound(actor, context, KINDS[context["kind"]][1])
+        elif action == "video:sound" and current_step == "video_voice":
+            self._sound(actor, context, context["prompt"])
+        elif action.startswith("video:audio:") and current_step == "video_audio":
+            mode = action.rsplit(":", 1)[-1]
+            if mode == "voice":
+                self._voice(actor, context)
+            elif mode in AUDIO_LABELS:
+                self._checkout(actor, dialog, context, mode)
         elif action.startswith("video:status:") and current_step in {"video_order", "video_orders"}:
             token = action.rsplit(":", 1)[-1]
             row = self.jobs.owned(dialog.user_id, token)
@@ -149,19 +166,52 @@ class VideoFlow:
                 self._present_order(actor, row)
         return True
 
+    def _profile(self, actor, kind, profile):
+        title, desc = KINDS[kind]
+        media_root = self.app.settings.data_dir / "video-demo"
+        demo = media_root / (DEMO_NAME[kind] + "-demo.mp4")
+        if (not media_root.is_symlink() and demo.is_file() and not demo.is_symlink()
+                and demo.resolve().parent == media_root.resolve()):
+            try:
+                self.app.transport.send_video_file_once(
+                    actor, demo, "Синтетический пример; параметры заказа указаны ниже.")
+            except MaxTransportError:
+                LOG.info("Video demo temporarily unavailable")
+        self.send(actor, f"{title} · 149 ₽\n{PROFILES[profile].description}\n\n{desc}\n\n"
+                  "В тестовой среде используйте синтетическое фото без реальных людей. "
+                  "Подтвердите, что вам 18+, у вас есть права на исходник и вы разрешаете "
+                  "передачу этого синтетического исходника Google для создания видео.",
+                  (Button("Подтверждаю · выбрать фото", "video:agree"),),
+                  "agree", {"kind": kind, "profile": profile})
+
     def _brief(self, actor, context, source):
         self.send(actor, "Выберите готовый сценарий или напишите свой (до 400 символов).",
                   (Button("Использовать готовый сценарий", "video:preset"),), "brief",
                   {**context, "source": source})
 
-    def _checkout(self, actor, dialog, context, prompt):
+    def _sound(self, actor, context, prompt):
+        if not prompt.strip() or len(prompt) > 400:
+            self._brief(actor, context, context["source"])
+            return
+        self.send(actor, "Какой звук добавить?",
+                  tuple(Button(label, "video:audio:" + mode) for mode, label in AUDIO_LABELS.items()),
+                  "audio", {**context, "prompt": prompt})
+
+    def _voice(self, actor, context, retry=False):
+        count = voice_limit(PROFILES[context["profile"]])
+        prefix = "Текст слишком длинный или не на русском. " if retry else ""
+        self.send(actor, f"{prefix}Пришлите короткий текст по-русски (до {count} слов, числа — словами).",
+                  (Button("Выбрать другой звук", "video:sound"),), "voice", context)
+
+    def _checkout(self, actor, dialog, context, mode, voice=""):
         s = self.app.settings
-        if not (s.video_provider_enabled and s.video_daily_budget_cents and s.gemini_api_key
+        profile = context.get("profile", DEFAULT_PROFILE)
+        if not (s.video_provider_enabled and s.gemini_api_key and self.jobs.can_export(profile)
                 and context.get("terms") == TERMS_VERSION):
             self.send(actor, "Видеогенерация выключена. Оплата недоступна.", (), "error")
             return
-        row = self.jobs.create(dialog.user_id, context["kind"], prompt, context["source"],
-                               agreed_at=context.get("agreed"))
+        row = self.jobs.create(dialog.user_id, context["kind"], context["prompt"], context["source"],
+                               agreed_at=context.get("agreed"), profile=profile, audio_mode=mode, voice_text=voice)
         self._present_order(actor, row)
 
     def _present_order(self, actor, row):
@@ -169,10 +219,12 @@ class VideoFlow:
         check = Button("Проверить оплату и видео", "video:status:" + token)
         if not row["paid_at"]:
             active = (row["expires_at"] > self.jobs.clock().isoformat()
-                      and self.app.settings.video_provider_enabled)
+                      and self.app.settings.video_provider_enabled and self.jobs.can_export(row["profile"]))
             buttons = (Button("Оплатить 149 ₽", self.app.payments._public_origin() + "/p/" + token), check)
-            self.send(actor, "Разовая оплата, не подписка. После подтверждения видео запустится автоматически."
-                      if active else "Срок ссылки истёк. Если деньги списались, не платите повторно.",
+            summary = f'{PROFILES[row["profile"]].description} · {AUDIO_LABELS[row["audio_mode"]]}'
+            self.send(actor, f"{summary}\nРазовая оплата, не подписка. "
+                      "После подтверждения видео запустится автоматически."
+                      if active else "Ссылка недоступна. Если деньги списались, не платите повторно.",
                       buttons if active else (check,), "order")
         else:
             status = {

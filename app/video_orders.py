@@ -14,11 +14,11 @@ from uuid import uuid4
 from PIL import Image, ImageOps
 
 from app.robokassa import RobokassaPaymentRequest
-from app.video_provider import MAX_VIDEO_BYTES, RESERVE_MICROS, VideoProviderError
+from app.video_export import VideoExportError, available as export_available, export_video, validate_final
+from app.video_profiles import DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES, generation_prompt, validate_audio
+from app.video_provider import VideoProviderError
 
 
-PRICE_MINOR = 14_900
-RECEIPT_NAME = "Ravuna: создание одного видео (6 секунд)"
 TERMS_VERSION = "video-test-v1"
 MAX_INPUT_BYTES = 8 * 1024 * 1024
 KINDS = {
@@ -26,7 +26,8 @@ KINDS = {
     "together": ("Оживление совместных фото", "Мягкая улыбка и естественное движение рядом."),
     "card": ("Персональные видеооткрытки", "Праздничная сцена с мягким светом и снегом."),
     "shoot": ("Живая фотосессия", "Плавное движение камеры и лёгкое движение одежды."),
-    "product": ("Видео для Wildberries и Ozon", "Плавный обзор товара без изменения его формы, цвета и упаковки."),
+    "wb": ("Видео для Wildberries", "Плавный обзор товара без изменения его формы, цвета и упаковки."),
+    "ozon": ("Видеообложка для Ozon", "Плавный обзор товара без изменения его формы, цвета и упаковки."),
     "ad": ("Рекламные видео для бизнеса", "Короткий рекламный кадр без изменения внешнего вида предметов."),
 }
 SCHEMA = """
@@ -42,7 +43,9 @@ CREATE TABLE IF NOT EXISTS video_jobs (
         'sending','delivered','failed','review','delivery_review','refunded')),
     reason TEXT, delivery_message_id TEXT, delivered_at TEXT,
     start_day TEXT, reserved_micros INTEGER NOT NULL DEFAULT 0,
-    cost_micros INTEGER, usage_json TEXT, elapsed_ms INTEGER
+    cost_micros INTEGER, usage_json TEXT, elapsed_ms INTEGER,
+    profile TEXT NOT NULL DEFAULT 'vertical-v1', audio_mode TEXT NOT NULL DEFAULT 'natural',
+    voice_text TEXT NOT NULL DEFAULT ''
 )
 """
 
@@ -66,6 +69,10 @@ class VideoOrders:
             raise ValueError("Video media directory must be private")
         with self.db.transaction() as con:
             con.execute(SCHEMA)
+            existing = {r[1] for r in con.execute("PRAGMA table_info(video_jobs)")}
+            for name, default in (("profile", DEFAULT_PROFILE), ("audio_mode", "natural"), ("voice_text", "")):
+                if name not in existing:
+                    con.execute(f"ALTER TABLE video_jobs ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
             con.execute("CREATE INDEX IF NOT EXISTS idx_video_jobs_state ON video_jobs(state,created_at)")
 
     def row(self, *, token=None, invoice=None):
@@ -103,10 +110,13 @@ class VideoOrders:
                 clean.save(file, format="JPEG", quality=90)
         return key
 
-    def create(self, user_id, kind, prompt, source_key, *, agreed_at):
+    def create(self, user_id, kind, prompt, source_key, *, agreed_at,
+               profile=DEFAULT_PROFILE, audio_mode="natural", voice_text=""):
         if (not self.settings.video_enabled or not agreed_at or kind not in KINDS
-                or not prompt.strip() or len(prompt) > 400):
+                or not prompt.strip() or len(prompt) > 400
+                or profile not in PROFILE_CHOICES.get(kind, (DEFAULT_PROFILE,))):
             raise ValueError("Invalid video checkout")
+        validate_audio(PROFILES[profile], audio_mode, voice_text)
         image = self._file(source_key, ".jpg")
         now = self.clock()
         with self.db.transaction() as con:
@@ -119,25 +129,31 @@ class VideoOrders:
             invoice = self.new_invoice(con, now)
             token = secrets.token_hex(16)
             con.execute("""INSERT INTO video_jobs(id,user_id,kind,instruction,input_sha256,terms_version,agreed_at,
-                created_at,invoice_id,token,expires_at,price_minor,currency,merchant_hash,receipt_name,state)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'awaiting_payment')""",
+                created_at,invoice_id,token,expires_at,price_minor,currency,merchant_hash,receipt_name,
+                profile,audio_mode,voice_text,state)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'awaiting_payment')""",
                 (source_key,user_id,kind,prompt,digest,TERMS_VERSION,agreed_at,now.isoformat(),
                  invoice,token,(now+timedelta(minutes=30)).isoformat(),PRICE_MINOR,"RUB",
-                 hashlib.sha256(self.provider.merchant_login.encode()).hexdigest(),RECEIPT_NAME))
+                 hashlib.sha256(self.provider.merchant_login.encode()).hexdigest(),PROFILES[profile].receipt,
+                 profile,audio_mode,voice_text))
             return con.execute("SELECT * FROM video_jobs WHERE id=?", (source_key,)).fetchone()
 
     def form(self, row, origin):
         if (row["state"] != "awaiting_payment" or row["expires_at"] <= self.clock().isoformat()
                 or not (self.settings.video_enabled and self.settings.video_provider_enabled
-                        and self.settings.video_daily_budget_cents)
+                        and self.can_export(row["profile"]))
                 or row["merchant_hash"] != hashlib.sha256(self.provider.merchant_login.encode()).hexdigest()):
             raise ValueError("Video checkout is no longer available")
         token = row["token"]
         return self.provider.payment_form(RobokassaPaymentRequest(
-            row["invoice_id"], PRICE_MINOR, RECEIPT_NAME, token, datetime.fromisoformat(row["expires_at"]),
-            RECEIPT_NAME, self.settings.payment_receipt_tax,
+            row["invoice_id"], row["price_minor"], row["receipt_name"], token, datetime.fromisoformat(row["expires_at"]),
+            row["receipt_name"], self.settings.payment_receipt_tax,
             f"{origin}/payment/success/{token}", f"{origin}/payment/fail/{token}",
         ))
+
+    def can_export(self, profile):
+        return (self.settings.video_daily_budget_cents * 10_000 >= PROFILES[profile].reserve_micros
+                and export_available())
 
     def accept(self, values):
         """Only signed ResultURL may enqueue. Late valid callbacks still count."""
@@ -149,7 +165,7 @@ class VideoOrders:
         if row is None:
             return None
         notice = self.provider.parse_notification(values)
-        if not (notice.signature_valid and notice.invoice_id == invoice and notice.amount_minor == PRICE_MINOR
+        if not (notice.signature_valid and notice.invoice_id == invoice and notice.amount_minor == row["price_minor"]
                 and secrets.compare_digest(notice.public_token, row["token"])
                 and row["merchant_hash"] == hashlib.sha256(self.provider.merchant_login.encode()).hexdigest()):
             return 400, "REJECTED"
@@ -174,38 +190,66 @@ class VideoOrders:
             spent = con.execute("""SELECT COALESCE(SUM(MAX(reserved_micros,COALESCE(cost_micros,0))),0)
                   FROM video_jobs WHERE start_day=?""", (day,)).fetchone()[0]
             unresolved = con.execute("SELECT 1 FROM video_jobs WHERE state IN ('running','review') LIMIT 1").fetchone()
-            if unresolved or spent + RESERVE_MICROS > limit:
+            if unresolved:
                 return None
             job = con.execute("""SELECT * FROM video_jobs WHERE state='queued' AND paid_at IS NOT NULL
                                  ORDER BY paid_at,id LIMIT 1""").fetchone()
             if job:
+                reserve = PROFILES[job["profile"]].reserve_micros
+                if spent + reserve > limit:
+                    return None
                 con.execute("UPDATE video_jobs SET state='running',start_day=?,reserved_micros=? WHERE id=?",
-                            (day, RESERVE_MICROS, job["id"]))
+                            (day, reserve, job["id"]))
             return job
 
-    def generate_one(self, adapter):
+    def generate_one(self, adapter, *, exporter=None):
+        if exporter is None and not export_available():
+            return
+        exporter = exporter or export_video
         job = self.claim()
         if job is None:
             return
         key = job["id"]
+        profile = PROFILES[job["profile"]]
         try:
             image = self._file(key, ".jpg")
             if hashlib.sha256(image.read_bytes()).hexdigest() != job["input_sha256"]:
                 raise VideoProviderError("source_changed", unknown=False)
-            result = adapter.generate(image, job["instruction"])
-            with self._file(key, ".mp4").open("xb") as file:
+            prompt = generation_prompt(job["instruction"], profile, job["audio_mode"], job["voice_text"])
+            result = adapter.generate(image, prompt, profile)
+            with self.db.transaction() as con:
+                con.execute("""UPDATE video_jobs SET usage_json=?,cost_micros=?,elapsed_ms=?
+                               WHERE id=? AND state='running'""",
+                            (json.dumps(result.usage), result.cost_micros, result.elapsed_ms, key))
+            raw = self._file(key, ".raw.mp4")
+            with raw.open("xb") as file:
                 file.write(result.mp4)
                 file.flush()
                 os.fsync(file.fileno())
+            self._export(key, profile, job["audio_mode"], exporter)
         except VideoProviderError as exc:
             self._failure(key, "review" if exc.unknown else "failed", str(exc))
+        except VideoExportError as exc:
+            self._failure(key, "review", str(exc))
         except Exception:
             self._failure(key, "review", "local_or_provider_unknown")
         else:
             with self.db.transaction() as con:
-                con.execute("""UPDATE video_jobs SET state='generated',usage_json=?,cost_micros=?,elapsed_ms=?
-                               WHERE id=? AND state='running'""",
-                            (json.dumps(result.usage), result.cost_micros, result.elapsed_ms, key))
+                con.execute("UPDATE video_jobs SET state='generated' WHERE id=? AND state='running'", (key,))
+            raw.unlink(missing_ok=True)
+
+    def _export(self, key, profile, mode, exporter):
+        temp = self._file(key, "." + uuid4().hex + ".export.mp4")
+        final = self._file(key, ".mp4")
+        if final.exists():
+            raise VideoExportError("export_already_exists")
+        try:
+            exporter(self._file(key, ".raw.mp4"), temp, profile, mode)
+            with temp.open("rb+") as output:
+                os.fsync(output.fileno())
+            temp.replace(final)
+        finally:
+            temp.unlink(missing_ok=True)
 
     def _failure(self, key, state, reason):
         with self.db.transaction() as con:
@@ -252,21 +296,29 @@ class VideoOrders:
         proof = hashlib.sha256(evidence.encode()).hexdigest()
         with self.db.transaction() as con:
             row = con.execute(
-                """SELECT id FROM video_jobs WHERE invoice_id=? AND paid_at IS NOT NULL
+                """SELECT id,state,profile,audio_mode FROM video_jobs WHERE invoice_id=? AND paid_at IS NOT NULL
                    AND state IN ('review','delivery_review') AND delivery_message_id IS NULL""",
                 (invoice,),
             ).fetchone()
             if not row:
                 return False
-            path = self._file(row["id"], ".mp4")
-            if not 16 <= path.stat().st_size <= MAX_VIDEO_BYTES:
-                return False
-            with path.open("rb") as source:
-                if source.read(8)[4:] != b"ftyp":
-                    return False
-            con.execute("UPDATE video_jobs SET state='generated',reason=? WHERE id=?",
-                        ("manual_recovery:" + proof, row["id"]))
-            return True
+        key = row["id"]
+        profile = PROFILES[row["profile"]]
+        path = self._file(key, ".mp4")
+        try:
+            if not path.exists():
+                self._export(key, profile, row["audio_mode"], export_video)
+            else:
+                validate_final(path, profile, row["audio_mode"])
+        except (VideoExportError, OSError):
+            return False
+        with self.db.transaction() as con:
+            changed = con.execute("""UPDATE video_jobs SET state='generated',reason=? WHERE id=?
+                                     AND state=? AND delivery_message_id IS NULL""",
+                                  ("manual_recovery:" + proof, key, row["state"])).rowcount == 1
+        if changed:
+            self._file(key, ".raw.mp4").unlink(missing_ok=True)
+        return changed
 
     def purge_eligible_media(self):
         # Paid unresolved orders keep their input and any result until reconciliation.
@@ -282,6 +334,7 @@ class VideoOrders:
                 result_limit = now - timedelta(days=self.settings.paid_retention_days)
                 if anchor < result_limit.isoformat():
                     self._file(row["id"], ".mp4").unlink(missing_ok=True)
+                    self._file(row["id"], ".raw.mp4").unlink(missing_ok=True)
             stale = (now - timedelta(days=self.settings.demo_retention_days)).timestamp()
             for file in self.root.iterdir():
                 match = re.fullmatch(r"([a-f0-9]{32})\.(jpg|upload)", file.name)

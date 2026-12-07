@@ -152,19 +152,30 @@ class MaxApplicationTests(TestCase):
     def test_sandbox_video_menu_to_single_checkout_without_taking_photo_credits(self):
         self.settings = replace(
             self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
-            video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60,
+            video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=80,
             gemini_api_key="fixture-video",
         )
         self.app, payment = self.paid_application()
+        from unittest.mock import patch
+        export_check = patch("app.video_orders.export_available", return_value=True)
+        export_check.start()
+        self.addCleanup(export_check.stop)
         self.app.handle(self.event("bot_started"))
         self.assertIn("🎬 Создать видео", [b.text for b in self.transport.messages[-1][2]])
         self.callback("video:menu")
         self.assertEqual(self.app.ui.current("u1").screen, "video_menu")
-        self.callback("video:kind:archive")
+        self.callback("video:kind:ozon")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_profile")
+        self.callback("video:profile:ozon-square-v1")
         self.callback("video:agree")
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
         self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
         self.callback("video:preset")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_audio")
+        self.callback("video:audio:voice")
+        self.app.handle(self.event("message_created", text="Buy this 1"))
+        self.assertEqual(self.app.ui.current("u1").screen, "video_voice")
+        self.app.handle(self.event("message_created", text="Попробуйте наш новый кофе"))
         checkout = self.app.ui.current("u1")
         self.assertEqual(checkout.screen, "video_order")
         with self.database.read() as conn:
@@ -172,6 +183,7 @@ class MaxApplicationTests(TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
         self.assertEqual(order["price_minor"], 14900)
         self.assertEqual(order["terms_version"], "video-test-v1")
+        self.assertEqual((order["profile"], order["audio_mode"]), ("ozon-square-v1", "voice"))
         self.assertIsNone(order["paid_at"])
         self.assertEqual(self.demo.commerce.balance(order["user_id"]).available, 2)
         self.assertIsNotNone(payment.video)
