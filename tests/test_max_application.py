@@ -2540,7 +2540,7 @@ class MaxApplicationTests(TestCase):
             path="/payments/robokassa/result",
         )
         self.assertTrue(webhook.accepted)
-        self.assertTrue(self.app.notify_continuation_pack_paid(order["id"]))
+        self.assertTrue(self.app.on_result_paid(order["id"]))
         paid_dialog = self.store.get("u1")
         self.assertEqual(paid_dialog.pending_action, "pending_paid")
         self.assertEqual(paid_dialog.current_gallery_item_id, dialog.current_gallery_item_id)
@@ -2571,6 +2571,11 @@ class MaxApplicationTests(TestCase):
                 ).fetchone()[0],
                 dialog.current_gallery_item_id,
             )
+
+        screen = self.app.ui.current("u1")
+        self.app.handle(replace(self.event("bot_started"), start_payload=f"pay_{order['public_token']}"))
+        self.assertEqual(self.app.ui.current("u1"), screen)
+        self.assertEqual(self.provider.calls, provider_calls + 1)
 
     def test_historical_pending_edit_does_not_block_new_photo_at_zero_balance(self):
         self.enable_single_screen()
@@ -2708,6 +2713,75 @@ class MaxApplicationTests(TestCase):
                 0,
             )
 
+    def _open_live_checkout(self, *, topup=False):
+        self.enable_single_screen()
+        self.app, payments = self.paid_application()
+        self.generate_first()
+        if topup:
+            self.app.handle(self.event("message_created", text="/start"))
+            self.callback("package:choose")
+            self.callback("package:buy")
+        else:
+            self.callback("result:unlock")
+        with self.database.read() as c:
+            order = c.execute("SELECT * FROM payment_orders WHERE payment_purpose=?",
+                              ("account_topup" if topup else "original_download",)).fetchone()
+        invoice, token = str(order["provider_invoice_id"]), order["public_token"]
+        values = dict(OutSum="49.00", InvId=invoice, Shp_order=token,
+                      SignatureValue=hashlib.sha256(f"49.00:{invoice}:two:Shp_order={token}".encode()).hexdigest())
+        return order, lambda: payments.process_webhook(values, method="POST", path="/payments/robokassa/result")
+
+    def test_result_topup_shows_live_menu_without_browser(self):
+        order, confirm = self._open_live_checkout(topup=True)
+        self.assertTrue(confirm().accepted)
+        self.assertTrue(self.app.on_result_paid(order["id"]))
+        self.assertEqual(self.store.get("u1").state, "main_menu")
+        self.assertEqual(self.app.ui.current("u1").screen, "main_menu")
+        self.assertFalse(self.transport.files)
+        self.assertEqual(self.demo.commerce.balance(order["user_id"]).available, 3)
+        self.assertEqual(self.demo.commerce.entitlement_balance(order["user_id"]).available, 1)
+
+    def test_result_updates_exact_checkout_without_browser_and_plain_reopen_preserves_it(self):
+        order, confirm = self._open_live_checkout()
+        checkout = self.app.ui.current("u1")
+        self.app.handle(self.event("bot_started"))
+        self.assertEqual(self.app.ui.current("u1"), checkout)
+        self.assertTrue(confirm().accepted)
+        self.assertTrue(self.app.on_result_paid(order["id"]))
+        self.assertTrue(confirm().duplicate)
+        result = self.app.ui.current("u1")
+        self.assertEqual(result.screen, "original_ready")
+        self.app.handle(self.event("bot_started"))
+        self.assertEqual(self.app.ui.current("u1"), result)
+        self.assertEqual(len(self.transport.files), 1)
+        self.assertEqual(self.demo.commerce.entitlement_balance(order["user_id"]).available, 0)
+
+    def test_late_result_preserves_newer_dialog_and_allows_explicit_exact_recovery(self):
+        order, confirm = self._open_live_checkout()
+        self.app.handle(self.event("message_created", text="/start"))
+        before = self.store.get("u1"), self.app.ui.current("u1")
+        self.assertTrue(confirm().accepted)
+        self.assertTrue(self.app.on_result_paid(order["id"]))
+        self.assertEqual((self.store.get("u1"), self.app.ui.current("u1")), before)
+        self.assertFalse(self.transport.files)
+        payload = f"pay_{order['public_token']}"
+        self.assertIn(payload, self.transport.messages[-1][2][0].action)
+        self.app.handle(replace(self.event("bot_started"), start_payload=payload))
+        delivered = self.app.ui.current("u1")
+        self.app.handle(replace(self.event("bot_started"), start_payload=payload))
+        self.assertEqual(self.app.ui.current("u1"), delivered)
+        self.assertEqual(len(self.transport.files), 1)
+        self.assertEqual(self.store.get("u1").current_version_id, order["version_id"])
+
+    def test_busy_dialog_does_not_block_result_or_replace_screen(self):
+        order, confirm = self._open_live_checkout()
+        before = self.app.ui.current("u1")
+        self.assertTrue(confirm().accepted)
+        with ThreadPoolExecutor(max_workers=1) as pool, self.app._dialog_lock("u1"):
+            self.assertTrue(pool.submit(self.app.on_result_paid, order["id"]).result(timeout=3))
+        self.assertEqual(self.app.ui.current("u1"), before)
+        self.assertFalse(self.transport.files)
+
     def test_payment_return_waits_for_resulturl_then_delivers_exact_original(self) -> None:
         self.generate_first()
         paid_app, payments = self.paid_application()
@@ -2820,6 +2894,7 @@ class MaxApplicationTests(TestCase):
         self.assertIn("Оплата подтверждена ✅", confirmed[1])
         self.assertIn("⚡ Обработки: 3", confirmed[1])
         self.assertIn("🖼 Оригиналы без водяного знака: 1", confirmed[1])
+        self.assertEqual(confirmed[2][0].action, f"payment:refresh:{token}")
         self.assertEqual(len(self.transport.files), file_count)
         with self.database.read() as connection:
             self.assertEqual(

@@ -545,6 +545,13 @@ class PaymentService:
     def short_payment_url(self, order: PaymentOrder) -> str:
         return f"{self._public_origin()}/p/{order.public_token}"
 
+    def bot_link(self, payload: str = "") -> str | None:
+        """Only explicit recovery actions carry a MAX start payload."""
+        bot = urlsplit(self.settings.max_bot_url)
+        if bot.scheme != "https" or bot.netloc != "max.ru" or not bot.path.strip("/"):
+            return None
+        return bot._replace(query=f"start={payload}" if payload else "", fragment="").geturl()
+
     def record_journey(self, order: PaymentOrder, event_type: str, *, event_key: str | None = None) -> None:
         record_payment_journey(self.database, order.id, event_type, at=self.clock(), event_key=event_key)
 

@@ -6,7 +6,7 @@ from collections.abc import Sequence
 
 
 # Boundary validation, not a default selection. Aliases are case-sensitive.
-SUPPORTED_PAYMENT_METHODS = frozenset({"BankCard", "SBP", "SberPay"})
+SUPPORTED_PAYMENT_METHODS = frozenset({"BankCard", "SBP", "SberPay", "TinkoffPay"})
 CONFIG_ERROR = "ROBOKASSA_PAYMENT_METHODS must be empty or contain unique supported aliases"
 
 

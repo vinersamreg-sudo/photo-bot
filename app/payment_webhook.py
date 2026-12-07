@@ -14,6 +14,7 @@ from app.payments import (
     PaymentError,
     PaymentExpired,
     PaymentService,
+    PaymentStatus,
     PaymentUnavailable,
 )
 
@@ -57,10 +58,8 @@ class PaymentWebhookServer:
             def log_message(self, format: str, *args: object) -> None:
                 LOGGER.info("Payment webhook request completed")
 
-            def _empty(self, status: int, *, location: str | None = None) -> None:
+            def _empty(self, status: int) -> None:
                 self.send_response(status)
-                if location:
-                    self.send_header("Location", location)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Length", "0")
@@ -72,25 +71,33 @@ class PaymentWebhookServer:
                 title: str,
                 message: str,
                 *,
-                refresh_url: str | None = None,
-                refresh_seconds: int = 2,
+                recovery_url: str | None = None,
+                status_url: str | None = None,
                 action_url: str | None = None,
                 action_label: str = "Обновить состояние",
             ) -> None:
-                refresh = (
-                    f'<meta http-equiv="refresh" content="{refresh_seconds};url={escape(refresh_url, quote=True)}">'
-                    if refresh_url else ""
-                )
                 action = (
-                    f'<p><a href="{escape(action_url or refresh_url, quote=True)}">'
+                    f'<p><a href="{escape(action_url, quote=True)}">'
                     f"{escape(action_label)}</a></p>"
-                    if action_url or refresh_url else ""
+                    if action_url else ""
+                )
+                recovery = (
+                    '<details><summary>Не нашли покупку в чате?</summary>'
+                    f'<p><a href="{escape(recovery_url, quote=True)}">Вернуться к этой покупке</a></p>'
+                    '<p>Если MAX предложит запустить бота, подтвердите переход к этой покупке.</p></details>'
+                    if recovery_url else ""
+                )
+                check = (
+                    f'<p><a href="{escape(status_url, quote=True)}">Проверить статус здесь</a></p>'
+                    if status_url else ""
                 )
                 body = (
                     "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
                     '<meta name="viewport" content="width=device-width,initial-scale=1">'
-                    f"{refresh}<title>{escape(title)}</title></head><body>"
-                    f"<main><h1>{escape(title)}</h1><p>{escape(message)}</p>{action}</main>"
+                    '<style>body{font:18px/1.5 system-ui;max-width:30rem;margin:2rem auto;padding:0 1rem}'
+                    'h1{font-size:1.5rem}a,summary{display:inline-block;padding:.6rem 0}</style>'
+                    f"<title>{escape(title)}</title></head><body>"
+                    f"<main><h1>{escape(title)}</h1><p>{escape(message)}</p>{action}{check}{recovery}</main>"
                     "</body></html>"
                 ).encode("utf-8")
                 self.send_response(status)
@@ -142,13 +149,6 @@ class PaymentWebhookServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _max_url(
-                self, token: str, *, failed: bool = False, refresh: bool = False
-            ) -> str:
-                separator = "&" if "?" in owner.service.settings.max_bot_url else "?"
-                prefix = "payrefresh_" if refresh else "payfail_" if failed else "pay_"
-                return f"{owner.service.settings.max_bot_url}{separator}start={prefix}{token}"
-
             def _handle_browser(self, parsed) -> bool:
                 path = parsed.path.rstrip("/")
                 routes = (
@@ -178,7 +178,7 @@ class PaymentWebhookServer:
                             410,
                             "Ссылка на оплату устарела",
                             "Обновить её можно в Ravuna.",
-                            action_url=self._max_url(token, refresh=True),
+                            action_url=owner.service.bot_link(f"payrefresh_{token}"),
                             action_label="Вернуться в Ravuna",
                         )
                         return True
@@ -191,24 +191,40 @@ class PaymentWebhookServer:
                 except (PaymentError, PaymentUnavailable):
                     self._page(404, "Ссылка недоступна", "Срок действия ссылки истёк или она неверна.")
                     return True
-                if kind == "fail":
-                    owner.service.record_journey(order, "fail_url_return")
-                    self._empty(303, location=self._max_url(token, failed=True))
-                    return True
-                owner.service.record_journey(order, "success_url_return")
-                if order.status.value in {
-                    "paid", "delivery_pending", "delivered", "partially_refunded"
+                owner.service.record_journey(order, f"{kind}_url_return")
+                # The browser route is not a payment verdict. Never force a new
+                # bot_started event: ResultURL already updates the existing chat.
+                recovery = None
+                if order.status in {
+                    PaymentStatus.PAID, PaymentStatus.DELIVERY_PENDING, PaymentStatus.DELIVERED
                 }:
-                    self._empty(303, location=self._max_url(token))
-                    return True
-                if order.status.value in {"failed", "cancelled", "expired", "refunded"}:
-                    self._empty(303, location=self._max_url(token, failed=True))
-                    return True
+                    title = "Оплата подтверждена"
+                    message = "Пакет начислен. Повторно платить не нужно."
+                    recovery = owner.service.bot_link(f"pay_{token}") if (
+                        order.purpose != "account_topup" and order.status != PaymentStatus.DELIVERED
+                    ) else None
+                elif order.status in {
+                    PaymentStatus.REFUNDED, PaymentStatus.PARTIALLY_REFUNDED, PaymentStatus.REFUND_PENDING
+                }:
+                    title = "По этой покупке оформляется или проведён возврат"
+                    message = "Уточните состояние возврата в поддержке Ravuna."
+                    recovery = None
+                elif owner.service.is_reusable_order(order) and kind == "success":
+                    title = "Проверяем оплату…"
+                    message = "Ждём подтверждения Robokassa. Не платите повторно. Обновите страницу или проверьте статус в чате."
+                    recovery = owner.service.bot_link(f"pay_{token}")
+                else:
+                    title = "Оплата пока не подтверждена"
+                    message = "Проверьте статус в чате. Если деньги списаны, не платите повторно."
+                    recovery = owner.service.bot_link(f"payfail_{token}")
                 self._page(
-                    200,
-                    "Проверяем оплату…",
-                    "Подтверждение от Robokassa ещё не получено.",
-                    refresh_url=path,
+                    200, title,
+                    message + " Закройте окно оплаты в MAX, чтобы вернуться в тот же чат Ravuna. "
+                    "Если вы в браузере, переключитесь в MAX или откройте чат по ссылке.",
+                    action_url=owner.service.bot_link(),
+                    action_label="Открыть Ravuna в MAX",
+                    recovery_url=recovery,
+                    status_url=path if order.status == PaymentStatus.PENDING else None,
                 )
                 return True
 

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional, Protocol, Sequence
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from app.attribution import AttributionService, parse_start_payload
 from app.config import Settings
@@ -172,6 +173,23 @@ def _pay_button_text(product_code: str) -> str:
 
 def _payment_status_button(order: PaymentOrder) -> Button:
     return Button("Проверить оплату", f"payment:status:{order.public_token}")
+
+
+def _checkout_context(context: dict[str, object], buttons: Sequence[Button]) -> dict[str, object]:
+    # Bind the actual rendered invoice to the existing UI revision, without
+    # persisting a bearer link. Also covers the zero-balance main menu.
+    context = dict(context)
+    context.pop("checkout_hash", None)
+    for button in buttons:
+        match = re.fullmatch(
+            r"(?:https://[^/]+/p/|payment:(?:status|refresh|renew):)([0-9a-f]{32})",
+            button.action,
+        )
+        if match:
+            return {**context, "checkout_hash": hashlib.sha256(match[1].encode()).hexdigest()}
+    return context
+
+
 PENDING_EDIT_PAYMENT_TEXT = (
     "У вас закончились обработки.\n\n"
     "Чтобы обработать эту фотографию, выберите подходящий вариант.\n\n"
@@ -259,6 +277,8 @@ class MaxApplication:
             promo_grants_enabled=settings.referral_promo_grants_enabled,
             clock=getattr(demo_service, "clock", lambda: datetime.now(timezone.utc)))
         self._checkout_lock = threading.RLock()
+        self._dialog_locks = WeakValueDictionary()
+        self._dialog_locks_guard = threading.Lock()
         self._gallery_navigation_lock = threading.RLock()
         self._result_retention_request = threading.local()
 
@@ -322,8 +342,15 @@ class MaxApplication:
             )
         return len(rows)
 
+    def _dialog_lock(self, user_id: str):
+        with self._dialog_locks_guard:
+            return self._dialog_locks.setdefault(user_id, threading.RLock())
+
     def handle(self, event: MaxIncomingEvent) -> bool:
         try:
+            if self.settings.max_single_screen_ui_enabled:
+                with self._dialog_lock(event.user_id):
+                    return self._handle_media_event(event)
             return self._handle_media_event(event)
         finally:
             self._cleanup_delivered_results()
@@ -600,9 +627,22 @@ class MaxApplication:
             event.event_type == "bot_started"
             or text.casefold() in {"/start", "старт"}
         )
+        # A plain HTTPS reopen can produce a bare bot_started. Preserve the
+        # active checkout/result; explicit /start and attributed links still work.
+        if (self.settings.max_single_screen_ui_enabled and event.event_type == "bot_started"
+                and not event.start_payload and not event.image_url):
+            active = self.ui.current(event.user_id)
+            if active and active.message_id and active.chat_id == event.chat_id and (
+                active.context.get("checkout_hash") or active.screen in {
+                    "pending_payment_success", "original_ready", "original_delivery_failed",
+                }
+            ):
+                return
         if (
             self.settings.max_single_screen_ui_enabled
             and event.event_type in {"message_created", "bot_started"}
+            # A completed recovery may need no replacement at all.
+            and not (is_start and (event.start_payload or "").startswith(("pay_", "payfail_")))
         ):
             self.ui.begin_user_input(
                 event.user_id, chat_id=event.chat_id,
@@ -733,6 +773,9 @@ class MaxApplication:
             return
         if failed:
             self.payments.record_journey(order, "max_payfail_return", event_key=event.event_key)
+        if self.settings.max_single_screen_ui_enabled and order.status == PaymentStatus.DELIVERED:
+            self.transport.send_message(event.user_id, "Оплата подтверждена. Оригинал уже отправлен в этот чат.")
+            return
         # A stale browser failure return after a valid ResultURL must not hide
         # an already confirmed purchase or disrupt exact pending-request resume.
         if failed and order.status in {
@@ -842,13 +885,20 @@ class MaxApplication:
         }:
             balance = self.demo.commerce.balance(order.user_id).available
             originals = self.demo.commerce.entitlement_balance(order.user_id).available
+            # Checking remains read-only. If the first MAX notification was
+            # lost, the owner can explicitly resume this order in the same chat.
+            resume = ()
+            if order.purpose != "account_topup" and order.status in {
+                PaymentStatus.PAID, PaymentStatus.DELIVERY_PENDING,
+            }:
+                resume = (Button("Вернуться к покупке", f"payment:refresh:{token}"),)
             self._send_message(
                 event.user_id,
                 "Оплата подтверждена ✅\n\n"
                 "Ваш баланс:\n"
                 f"⚡ Обработки: {balance}\n"
                 f"🖼 Оригиналы без водяного знака: {originals}",
-                (Button("← Назад", "nav:back:main"),),
+                (*resume, Button("← Назад", "nav:back:main")),
                 screen="payment_status_paid",
             )
             return
@@ -1020,7 +1070,7 @@ class MaxApplication:
                 text=text,
                 buttons=buttons,
                 screen=screen,
-                context=context,
+                context=_checkout_context(context, buttons),
                 chat_id=dialog.chat_id if dialog else None,
                 expected_revision=kwargs.pop("expected_revision", None),
                 notify=bool(kwargs.pop("notify", False)),
@@ -1056,7 +1106,7 @@ class MaxApplication:
                 text=caption,
                 buttons=buttons,
                 screen=screen,
-                context=context,
+                context=_checkout_context(context, buttons),
                 chat_id=dialog.chat_id if dialog else None,
                 image=image,
                 expected_revision=expected_revision,
@@ -3074,6 +3124,41 @@ class MaxApplication:
         except MaxTransportError:
             LOGGER.info("MAX payment keyboard could not be deactivated")
 
+    def on_result_paid(self, order_id: str) -> bool:
+        """Only replace the exact checkout. Never wait for an in-flight edit."""
+        if not self.settings.max_single_screen_ui_enabled:
+            return self.notify_continuation_pack_paid(order_id)
+        with self.database.read() as connection:
+            row = connection.execute(
+                """SELECT u.platform_user_id,o.user_id,o.public_token,o.payment_purpose
+                   FROM payment_orders o JOIN users u ON u.id=o.user_id
+                   JOIN continuation_pack_grants g ON g.payment_order_id=o.id
+                   WHERE o.id=? AND o.status IN ('paid','delivery_pending','delivered')""",
+                (order_id,),
+            ).fetchone()
+        if row is None:
+            return False
+        user = row["platform_user_id"]
+        token = row["public_token"]
+        lock = self._dialog_lock(user)
+        if lock.acquire(blocking=False):
+            try:
+                active = self.ui.current(user)
+                if active and active.context.get("checkout_hash") == hashlib.sha256(token.encode()).hexdigest():
+                    return self.notify_continuation_pack_paid(order_id)
+            finally:
+                lock.release()
+        # Older clients, busy dialogs and newer screens get a separate receipt.
+        # No UI replacement, new order, debit or automatic delivery here.
+        edits = self.demo.commerce.balance(row["user_id"]).available
+        originals = self.demo.commerce.entitlement_balance(row["user_id"]).available
+        link = self.payments.bot_link(f"pay_{token}") if row["payment_purpose"] != "account_topup" else None
+        self.transport.send_message(
+            user, f"Оплата подтверждена ✅\nОбработок: {edits}. Оригиналов: {originals}.",
+            (Button("Вернуться к этой покупке", link),) if link else (),
+        )
+        return True
+
     def notify_continuation_pack_paid(self, order_id: str) -> bool:
         try:
             return self._notify_continuation_pack_paid(order_id)
@@ -3092,7 +3177,7 @@ class MaxApplication:
                           COALESCE(i.pending_request_id,o.pending_request_id) AS pending_request_id,
                           r.session_id AS pending_session_id,
                           r.gallery_item_id AS pending_gallery_item_id,
-                          r.prompt AS pending_prompt
+                          r.prompt AS pending_prompt,r.status AS pending_status
                    FROM payment_orders o
                    LEFT JOIN payment_intents i ON i.id=o.intent_id
                    LEFT JOIN gallery_versions v ON v.id=COALESCE(i.version_id,o.version_id)
@@ -3110,6 +3195,9 @@ class MaxApplication:
         balance = self.demo.commerce.balance(row["user_id"])
         entitlements = self.demo.commerce.entitlement_balance(row["user_id"])
         if row["pending_request_id"]:
+            if row["pending_status"] in {"processing", "completed"}:
+                self.transport.send_message(row["platform_user_id"], "Оплата подтверждена. Обработка уже запускалась.")
+                return True
             if (
                 not row["pending_session_id"]
                 or not row["pending_gallery_item_id"]
@@ -3289,7 +3377,8 @@ class MaxApplication:
                     row["platform_user_id"],
                     "✅ Оплата прошла успешно\n\n"
                     "Оригинал отправлен.\n\n"
-                    f"Доступно обработок: {balance.available}",
+                    f"Доступно обработок: {balance.available}\n"
+                    f"Доступно оригиналов: {self.demo.commerce.entitlement_balance(row['user_id']).available}",
                     delivered_actions(),
                     screen="original_ready",
                 )

@@ -249,8 +249,10 @@ All three options use the same short mobile-safe labels and explicit composition
 above. Ordinary selection never includes “Проверить оплату”; an existing pending
 checkout retains that action. The 490 ₽ preparation is not production activation.
 
-Do not call the package “generations”. Browser return pages explain that only the
-server ResultURL confirms payment.
+Do not call the package “generations”. Only server ResultURL confirms payment.
+Close the payment window to resume the same MAX chat; the plain HTTPS link
+is optional. Never force a browser redirect to a start payload. An explicit
+order recovery link may still prompt for Start, depending on the MAX client.
 
 If a 30-minute short checkout link has expired, the browser page says:
 “Ссылка на оплату устарела. Обновить её можно в Ravuna” and offers a return to
@@ -261,9 +263,11 @@ never reuse a `pending` order whose `expires_at` has passed.
 
 ## Post-payment state
 
-- A confirmed original purchase automatically delivers the original for the
+- When its checkout is still active, a confirmed original purchase delivers the original for the
   exact selected version; a processing purchase resumes the exact durable
   pending prompt and one or two source images.
+- If another screen is active or busy, leave it intact and send balances
+  separately with explicit recovery for a version or saved request.
 - Show current edit/original balances briefly.
 - Do not force a return through “Мои работы” to obtain the paid original.
 - Repeated download of an already unlocked version remains understandable and
