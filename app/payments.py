@@ -297,6 +297,18 @@ class PaymentService:
         self.commerce = CommerceService(
             database, clock, paid_retention_days=settings.paid_retention_days
         )
+        self.video = None
+        # This PR is an isolated sandbox pilot. Production intentionally cannot
+        # instantiate the video flow even if a flag is accidentally set.
+        if settings.app_env == "test" and settings.robokassa_mode == "sandbox" and provider:
+            with database.read() as connection:
+                exists = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='video_jobs'"
+                ).fetchone()
+            if settings.video_enabled or exists:
+                from app.video_orders import VideoOrders
+
+                self.video = VideoOrders(database, settings, provider, _next_provider_invoice_id, clock)
 
     def _audit(
         self,

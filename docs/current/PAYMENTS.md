@@ -15,6 +15,17 @@
 
 ## Provider configuration
 
+The Ravuna Video draft is test/sandbox/owner-only and disabled by default.
+Its 149 ₽ invoice uses the shared invoice allocator, a separate video_jobs
+table and signed ResultURL; it never grants or consumes photo credits.
+The provider switch and budget default to off/zero. No production deployment
+or Google approval is implied. Interrupted generation/delivery is held for
+review; `python -m app.video_operator` can reconcile an existing local MP4 or
+record a refund already confirmed by the payment provider in the sandbox.
+The result has no Ravuna overlay; the provider's embedded SynthID is preserved.
+The sandbox reads the separately staged, rights-cleared demo MP4s from
+`data/video-demo`; no demo assets are deployed by this draft.
+
 - Provider: Robokassa.
 - Production mode uses SHA-256.
 - Receipt item is package-specific, quantity 1, tax `none`, with exact sum

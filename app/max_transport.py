@@ -697,6 +697,12 @@ class MaxApiClient:
                 ) from exc
             return None
 
+    def send_video_file_once(self, platform_user_id: str, file_path: Path, caption: str) -> str:
+        # A generic MP4 attachment keeps the downloadable original; do not
+        # replay a send if MAX may already have delivered it.
+        token = self.upload_file(file_path, "ravuna-video.mp4")
+        return self.send_message(platform_user_id, caption, (), file_token=token)
+
     def send_file(
         self,
         platform_user_id: str,

@@ -92,6 +92,9 @@ class Settings:
     robokassa_password3: str = ""
     robokassa_hash_algorithm: str = "sha256"
     robokassa_payment_methods: tuple[str, ...] = ()
+    video_enabled: bool = False
+    video_provider_enabled: bool = False
+    video_daily_budget_cents: int = 0
     robokassa_sandbox_duplicate_probe: bool = False
     robokassa_sandbox_order_baseline: int = 0
     robokassa_payment_url: str = "https://auth.robokassa.ru/Merchant/Index.aspx"
@@ -510,6 +513,9 @@ def load_settings(
                 raise ValueError(f"{name} must use services.robokassa.ru over HTTPS")
 
     return Settings(
+        video_enabled=_boolean(values, "RAVUNA_VIDEO_ENABLED", False),
+        video_provider_enabled=_boolean(values, "RAVUNA_VIDEO_PROVIDER_ENABLED", False),
+        video_daily_budget_cents=max(0, int(values.get("RAVUNA_VIDEO_DAILY_BUDGET_CENTS", "0") or "0")),
         openai_api_key=values.get("OPENAI_API_KEY", "").strip(),
         openai_image_model=image_model,
         app_env=app_env,

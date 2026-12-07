@@ -149,6 +149,35 @@ class FakeMaxTransport:
 
 
 class MaxApplicationTests(TestCase):
+    def test_sandbox_video_menu_to_single_checkout_without_taking_photo_credits(self):
+        self.settings = replace(
+            self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+            video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60,
+            gemini_api_key="fixture-video",
+        )
+        self.app, payment = self.paid_application()
+        self.app.handle(self.event("bot_started"))
+        self.assertIn("🎬 Создать видео", [b.text for b in self.transport.messages[-1][2]])
+        self.callback("video:menu")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_menu")
+        self.callback("video:kind:archive")
+        self.callback("video:agree")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
+        self.callback("video:preset")
+        checkout = self.app.ui.current("u1")
+        self.assertEqual(checkout.screen, "video_order")
+        with self.database.read() as conn:
+            order = conn.execute("SELECT * FROM video_jobs").fetchone()
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
+        self.assertEqual(order["price_minor"], 14900)
+        self.assertEqual(order["terms_version"], "video-test-v1")
+        self.assertIsNone(order["paid_at"])
+        self.assertEqual(self.demo.commerce.balance(order["user_id"]).available, 2)
+        self.assertIsNotNone(payment.video)
+        self.app.handle(self.event("bot_started"))
+        self.assertEqual(self.app.ui.current("u1"), checkout)
+
     def test_medium_package_selection_account_repeat_and_replay(self):
         paid_app,payments=self.paid_application()
         paid_app.handle(self.event('bot_started'))
