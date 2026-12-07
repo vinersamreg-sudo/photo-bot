@@ -29,10 +29,14 @@
 
 1. Ravuna shows one payment offer for an explicit completed version, durable
    pending edit request or account top-up. Rendering the offer creates/reuses
-   one target-scoped PaymentIntent and PaymentOrder.
+   target-scoped PaymentIntent and PaymentOrder records.
 2. The package-specific pay button contains only Ravuna's short opaque URL
    `https://ravuna.ru/p/<opaque-token>`; no long provider URL or intermediate
    “link ready” screen is shown.
+   The single-screen tariff menu prepares one reusable unpaid order per
+   available tariff for the same target. All successful preparations render
+   as links on the first menu. A prepared order alone is not a checkout open
+   or a payment attempt; use `payment_link_opened` to count opened checkouts.
 3. The short endpoint resolves only an active owned order and returns an
    auto-submitted POST form to Robokassa. Provider parameters are hidden form
    fields, so the browser address bar does not contain the long signed query.

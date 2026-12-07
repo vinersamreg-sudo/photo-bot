@@ -154,12 +154,12 @@ _PREVIEW_WATERMARK_REQUESTS = (
         r"\b(?:дай\w*|дайте|получ\w*|скача\w*|пришл\w*|отправ\w*|нуж\w*)\b"
     ),
 )
-PAYMENT_OFFER_TEXT = (
-    PURCHASE_OPTIONS_TEXT
-    + "\n\nРазовая покупка. Автосписаний и подписки нет.\n\n"
+PAYMENT_TERMS_TEXT = (
+    "Разовая покупка. Автосписаний и подписки нет.\n\n"
     "После подтверждения оплаты баланс обновится автоматически "
     "в течение нескольких секунд."
 )
+PAYMENT_OFFER_TEXT = PURCHASE_OPTIONS_TEXT + "\n\n" + PAYMENT_TERMS_TEXT
 
 
 def _package_offer_text(product_code: str) -> str:
@@ -180,13 +180,17 @@ def _checkout_context(context: dict[str, object], buttons: Sequence[Button]) -> 
     # persisting a bearer link. Also covers the zero-balance main menu.
     context = dict(context)
     context.pop("checkout_hash", None)
+    context.pop("checkout_hashes", None)
+    hashes = []
     for button in buttons:
         match = re.fullmatch(
             r"(?:https://[^/]+/p/|payment:(?:status|refresh|renew):)([0-9a-f]{32})",
             button.action,
         )
         if match:
-            return {**context, "checkout_hash": hashlib.sha256(match[1].encode()).hexdigest()}
+            hashes.append(hashlib.sha256(match[1].encode()).hexdigest())
+    if hashes:
+        context["checkout_hashes"] = list(dict.fromkeys(hashes))
     return context
 
 
@@ -515,7 +519,7 @@ class MaxApplication:
                 "Бесплатные обработки закончились.\n\n" + PURCHASE_OPTIONS_TEXT,
                 (
                     Button("⬇ Получить оригинал", "result:unlock"),
-                    *purchase_buttons("offer"),
+                    *self._offer_entry_buttons(purchase_buttons("offer")),
                     Button("📂 Мои работы", "studio:works"),
                     Button("← Назад", "nav:back:work"),
                 ),
@@ -633,7 +637,7 @@ class MaxApplication:
                 and not event.start_payload and not event.image_url):
             active = self.ui.current(event.user_id)
             if active and active.message_id and active.chat_id == event.chat_id and (
-                active.context.get("checkout_hash") or active.screen in {
+                active.context.get("checkout_hashes") or active.context.get("checkout_hash") or active.screen in {
                     "pending_payment_success", "original_ready", "original_delivery_failed",
                 }
             ):
@@ -945,19 +949,26 @@ class MaxApplication:
         self, event: MaxIncomingEvent, order: PaymentOrder
     ) -> None:
         payment_url = self.payments.short_payment_url(order)
+        offer_text = _package_offer_text(order.product_code)
+        if self.settings.max_single_screen_ui_enabled:
+            offer_text = (
+                f"Пакет за {order.amount_minor // 100} ₽\n"
+                f"Обработок: {order.generation_credit_quantity}. "
+                f"Оригиналов: {order.unlock_entitlement_quantity}.\n\n{PAYMENT_TERMS_TEXT}"
+            )
         if order.purpose == "account_topup":
             self._reset_dialog_to_main(event.user_id, event.event_key)
             self.store.update(event.user_id, user_id=order.user_id)
             self._send_message(
                 event.user_id,
-                _package_offer_text(order.product_code),
+                offer_text,
                 (
                     Button(
                         _pay_button_text(order.product_code),
                         payment_url,
                     ),
                     _payment_status_button(order),
-                    *purchase_buttons("buy", exclude=order.product_code),
+                    *self._other_checkout_packages("buy", order),
                     Button("← Назад", "nav:back:main"),
                 ),
                 screen="payment_offer",
@@ -990,11 +1001,11 @@ class MaxApplication:
             self._send_image(
                 event.user_id,
                 self._selected_preview_path(updated),
-                _package_offer_text(order.product_code),
+                offer_text,
                 (
                     Button(_pay_button_text(order.product_code), payment_url),
                     _payment_status_button(order),
-                    *purchase_buttons("offer", exclude=order.product_code),
+                    *self._other_checkout_packages("offer", order),
                     Button("← Назад", "nav:back:work"),
                 ),
                 screen="payment_offer",
@@ -1027,20 +1038,24 @@ class MaxApplication:
                 pending_action="checkout",
                 pending_request_id=order.pending_request_id,
             )
+            if self.settings.max_single_screen_ui_enabled:
+                pending_text = "Запрос и фото сохранены.\n\n" + offer_text
+            elif order.product_code == PRODUCT_CODE:
+                pending_text = PENDING_EDIT_PAYMENT_TEXT
+            else:
+                pending_text = (
+                    "У вас закончились обработки.\n\n"
+                    "Чтобы обработать эту фотографию, выберите подходящий вариант.\n\n"
+                    + offer_text
+                )
             self._send_image(
                 event.user_id,
                 source_path,
-                (
-                    PENDING_EDIT_PAYMENT_TEXT
-                    if order.product_code == PRODUCT_CODE
-                    else "У вас закончились обработки.\n\n"
-                    "Чтобы обработать эту фотографию, выберите подходящий вариант.\n\n"
-                    + _package_offer_text(order.product_code)
-                ),
+                pending_text,
                 (
                     Button(_pay_button_text(order.product_code), payment_url),
                     _payment_status_button(order),
-                    *purchase_buttons("buy", exclude=order.product_code),
+                    *self._other_checkout_packages("buy", order),
                     Button("← Назад", "nav:back:main"),
                 ),
                 screen="pending_payment_offer",
@@ -1052,6 +1067,12 @@ class MaxApplication:
             return
 
         raise PaymentError("Payment target is invalid")
+
+    def _other_checkout_packages(self, kind: str, order: PaymentOrder) -> tuple[Button, ...]:
+        # Renewal and old callback cards reopen just the selected invoice.
+        if self.settings.max_single_screen_ui_enabled:
+            return ()
+        return purchase_buttons(kind, exclude=order.product_code)
 
     def _send_view(self, user_id: str, view: View, *, screen: Optional[str] = None) -> str:
         return self._send_message(
@@ -1284,10 +1305,12 @@ class MaxApplication:
             except (PaymentError, PaymentUnavailable) as exc:
                 self._record_payment_preparation_failure(exc)
                 LOGGER.warning("Start payment offer is temporarily unavailable")
-        self._send_view(
-            user_id,
-            self._main_view(balance, originals, payment_url, payment_status_action),
-        )
+        view = self._main_view(balance, originals, payment_url, payment_status_action)
+        if balance == 0:
+            view = View(view.text, self._direct_payment_choices(
+                view.buttons, account_id, event_key, account_purchase=True,
+            ))
+        self._send_view(user_id, view)
 
     def _main_view(self, balance, originals, payment_url=None, payment_status_action=None):
         return main_menu(balance, originals, payment_url, payment_status_action,
@@ -1506,8 +1529,11 @@ class MaxApplication:
             self._record_rating(event, dialog, rating)
         elif action == "package:choose":
             self._reset_dialog_to_main(event.user_id, event.event_key)
-            self._send_message(event.user_id, PURCHASE_OPTIONS_TEXT,
-                (*purchase_buttons("buy"), Button("← Назад", "nav:back:main")),
+            buttons = self._direct_payment_choices(
+                purchase_buttons("buy"), dialog.user_id, event.event_key, account_purchase=True,
+            )
+            self._send_message(event.user_id, PAYMENT_OFFER_TEXT,
+                (*buttons, Button("← Назад", "nav:back:main")),
                 screen="payment_offer")
         elif action == "package:buy":
             self._buy_continuation_pack(event, dialog, PRODUCT_CODE)
@@ -2369,12 +2395,13 @@ class MaxApplication:
                 referral_v2_enabled=self.settings.referral_v2_enabled,
                 referral_promos_enabled=self.settings.referral_promo_grants_enabled)
             caption = result_view.text
+            buttons = self._offer_entry_buttons(result_view.buttons)
             if self.settings.max_single_screen_ui_enabled:
                 try:
                     rendered = self.ui.render(
                         event.user_id,
                         text=caption,
-                        buttons=result_view.buttons,
+                        buttons=buttons,
                         screen="result_ready",
                         context={
                             "gallery_item_id": dialog.current_gallery_item_id,
@@ -2769,8 +2796,10 @@ class MaxApplication:
                 event.user_id,
                 "Фото сохранено. Обработки закончились. Выберите пакет, "
                 "затем откройте «Обработать фото» и снова введите описание.\n\n"
-                + PURCHASE_OPTIONS_TEXT,
-                (*purchase_buttons("buy"), Button("← Назад", "nav:back:main")),
+                + PAYMENT_OFFER_TEXT,
+                (*self._direct_payment_choices(
+                    purchase_buttons("buy"), dialog.user_id, event.event_key, account_purchase=True,
+                ), Button("← Назад", "nav:back:main")),
                 screen="payment_offer",
             )
             return
@@ -2806,7 +2835,10 @@ class MaxApplication:
             (
                 Button(SMALL_PURCHASE_BUTTON_TEXT, payment_url),
                 *((status_button,) if status_button is not None else ()),
-                *purchase_buttons("buy", exclude=PRODUCT_CODE),
+                *self._direct_payment_choices(
+                    purchase_buttons("buy", exclude=PRODUCT_CODE), dialog.user_id,
+                    event.event_key, pending_request_id=request_id,
+                ),
                 Button("← Назад", "nav:back:main"),
             ),
             screen="pending_payment_offer",
@@ -2886,7 +2918,7 @@ class MaxApplication:
                     current.current_version_id,
                     product_code=product_code,
                 )
-                if reusable is not None:
+                if reusable is not None and not self.settings.max_single_screen_ui_enabled:
                     self._render_refreshed_checkout(event, reusable)
                     return
         dialog = current
@@ -2935,7 +2967,10 @@ class MaxApplication:
         offer_buttons = (
             Button(_pay_button_text(product_code), payment_url),
             *((status_button,) if status_button is not None else ()),
-            *purchase_buttons("offer", exclude=product_code),
+            *self._direct_payment_choices(
+                purchase_buttons("offer", exclude=product_code), dialog.user_id,
+                event.event_key, version_id=dialog.current_version_id,
+            ),
             Button("← Назад", "nav:back:work"),
         )
         offer_text = _package_offer_text(product_code)
@@ -2960,6 +2995,52 @@ class MaxApplication:
             "payment_offer_opened",
             idempotency_key=f"payment-offer:{event.event_key}",
             user_id=dialog.user_id,
+        )
+
+    def _direct_payment_choices(
+        self,
+        buttons: Sequence[Button],
+        user_id: str | None,
+        event_key: str,
+        *,
+        version_id: str | None = None,
+        pending_request_id: str | None = None,
+        account_purchase: bool = False,
+    ) -> tuple[Button, ...]:
+        """Bind each price to a reusable, unpaid order for the same target."""
+        if not (user_id and self.settings.payments_enabled and self.settings.max_single_screen_ui_enabled):
+            return tuple(buttons)
+        codes = {
+            purchase_action(code, kind): code
+            for code in (PRODUCT_CODE, MEDIUM_PACKAGE.code, LARGE_PACKAGE.code)
+            for kind in ("buy", "offer")
+        }
+        rendered = []
+        for button in buttons:
+            code = codes.get(button.action)
+            if code:
+                try:
+                    order = self.payments.create_order(
+                        user_id, version_id, f"max-choice:{event_key}:{code}",
+                        pending_request_id=pending_request_id,
+                        account_purchase=account_purchase, product_code=code,
+                    )
+                except PaymentError as exc:
+                    self._record_payment_preparation_failure(exc)
+                else:
+                    button = Button(button.text, self.payments.short_payment_url(order), button.row)
+            rendered.append(button)
+        return tuple(rendered)
+
+    def _offer_entry_buttons(self, buttons: Sequence[Button]) -> tuple[Button, ...]:
+        # A preview can be rendered before its transaction commits. Present a
+        # single entry into its tariff menu, not fake price links.
+        if not (self.settings.max_single_screen_ui_enabled and self.settings.payments_enabled):
+            return tuple(buttons)
+        return tuple(
+            Button("Выбрать пакет", button.action, button.row)
+            if button.action == "package:offer" else button
+            for button in buttons if not button.action.startswith("package:offer:")
         )
 
     def _buy_continuation_pack(
@@ -3144,7 +3225,9 @@ class MaxApplication:
         if lock.acquire(blocking=False):
             try:
                 active = self.ui.current(user)
-                if active and active.context.get("checkout_hash") == hashlib.sha256(token.encode()).hexdigest():
+                digest = hashlib.sha256(token.encode()).hexdigest()
+                if active and (digest in active.context.get("checkout_hashes", []) or
+                               digest == active.context.get("checkout_hash")):
                     return self.notify_continuation_pack_paid(order_id)
             finally:
                 lock.release()
@@ -3565,6 +3648,7 @@ class MaxApplication:
         buttons = gallery_item_actions(remaining,
             referral_v2_enabled=self.settings.referral_v2_enabled,
             referral_promos_enabled=self.settings.referral_promo_grants_enabled)
+        buttons = self._offer_entry_buttons(buttons)
         if not self._send_image(
             platform_user_id, current.preview_path, caption, buttons,
             screen=NAV_WORK,

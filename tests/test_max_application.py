@@ -2456,7 +2456,7 @@ class MaxApplicationTests(TestCase):
         self.assertIsNotNone(dialog.pending_request_id)
         self.assertNotEqual(dialog.current_gallery_item_id, old_item_id)
         pending_cards = [
-            (entry[1], entry[2])
+            (entry[1], entry[2], entry[3])
             for entry in [*self.transport.images, *self.transport.image_edits]
             if entry[2] == PENDING_EDIT_PAYMENT_TEXT
         ]
@@ -2479,9 +2479,16 @@ class MaxApplicationTests(TestCase):
             ).fetchone()
             self.assertEqual(pending["gallery_item_id"], dialog.current_gallery_item_id)
             self.assertEqual(pending["prompt"], "Поменять одежду. Улучшить фон.")
+            pending_orders = connection.execute(
+                """SELECT amount_minor,public_token FROM payment_orders
+                   WHERE pending_request_id=? ORDER BY amount_minor""",
+                (dialog.pending_request_id,),
+            ).fetchall()
+            self.assertEqual([row["amount_minor"] for row in pending_orders], [4900, 49000, 199000])
             self.assertEqual(
-                connection.execute("SELECT COUNT(*) FROM payment_intents").fetchone()[0],
-                2,
+                {button.action.rsplit("/", 1)[-1] for button in pending_cards[0][2]
+                 if button.text.startswith("Купить за ")},
+                {row["public_token"] for row in pending_orders},
             )
 
             self.assertEqual(
@@ -2518,8 +2525,11 @@ class MaxApplicationTests(TestCase):
             self.assertIsNone(intent["attempt_id"])
             self.assertEqual(order["pending_request_id"], dialog.pending_request_id)
             self.assertEqual(
-                connection.execute("SELECT COUNT(*) FROM payment_intents").fetchone()[0],
-                2,
+                connection.execute(
+                    "SELECT COUNT(*) FROM payment_intents WHERE pending_request_id=?",
+                    (dialog.pending_request_id,),
+                ).fetchone()[0],
+                3,
             )
 
         amount = "49.00"
@@ -2713,37 +2723,71 @@ class MaxApplicationTests(TestCase):
                 0,
             )
 
-    def _open_live_checkout(self, *, topup=False):
+    def _open_live_checkout(self, *, topup=False, amount=49):
         self.enable_single_screen()
         self.app, payments = self.paid_application()
         self.generate_first()
         if topup:
             self.app.handle(self.event("message_created", text="/start"))
             self.callback("package:choose")
-            self.callback("package:buy")
         else:
             self.callback("result:unlock")
         with self.database.read() as c:
-            order = c.execute("SELECT * FROM payment_orders WHERE payment_purpose=?",
-                              ("account_topup" if topup else "original_download",)).fetchone()
+            order = c.execute("SELECT * FROM payment_orders WHERE payment_purpose=? AND amount_minor=?",
+                              ("account_topup" if topup else "original_download", amount * 100)).fetchone()
         invoice, token = str(order["provider_invoice_id"]), order["public_token"]
-        values = dict(OutSum="49.00", InvId=invoice, Shp_order=token,
-                      SignatureValue=hashlib.sha256(f"49.00:{invoice}:two:Shp_order={token}".encode()).hexdigest())
+        total = f"{amount}.00"
+        values = dict(OutSum=total, InvId=invoice, Shp_order=token,
+                      SignatureValue=hashlib.sha256(f"{total}:{invoice}:two:Shp_order={token}".encode()).hexdigest())
         return order, lambda: payments.process_webhook(values, method="POST", path="/payments/robokassa/result")
 
     def test_result_topup_shows_live_menu_without_browser(self):
-        order, confirm = self._open_live_checkout(topup=True)
+        order, confirm = self._open_live_checkout(topup=True, amount=490)
         self.assertTrue(confirm().accepted)
         self.assertTrue(self.app.on_result_paid(order["id"]))
         self.assertEqual(self.store.get("u1").state, "main_menu")
         self.assertEqual(self.app.ui.current("u1").screen, "main_menu")
         self.assertFalse(self.transport.files)
-        self.assertEqual(self.demo.commerce.balance(order["user_id"]).available, 3)
-        self.assertEqual(self.demo.commerce.entitlement_balance(order["user_id"]).available, 1)
+        self.assertEqual(self.demo.commerce.balance(order["user_id"]).available, 23)
+        self.assertEqual(self.demo.commerce.entitlement_balance(order["user_id"]).available, 11)
+
+    def test_all_tariffs_are_links_on_first_menu_and_reuse_unpaid_orders(self):
+        self._open_live_checkout(topup=True)
+        payments = self.app.payments
+
+        def verify_links(cards):
+            # The single-screen transport may update the menu in place.
+            buttons = next(entry for entry in reversed(cards) if "Автосписаний и подписки нет." in entry[1])[2]
+            links = {int(b.text.split()[2]): b.action for b in buttons if b.text.startswith("Купить за ")}
+            self.assertEqual(set(links), {49, 490, 1990})
+            for rub, link in links.items():
+                self.assertRegex(link, r"^https://ravuna\.ru/p/[0-9a-f]{32}$")
+                token = link.rsplit("/", 1)[-1]
+                self.assertEqual(dict(payments.payment_redirect_form(token).fields)["OutSum"], f"{rub}.00")
+                self.assertEqual(payments.order_by_public_token(token).purpose, "account_topup")
+            return links
+
+        first = verify_links(self.transport.messages + self.transport.edits)
+        messages, edits = len(self.transport.messages), len(self.transport.edits)
+        self.callback("package:choose")
+        self.assertEqual(verify_links(self.transport.messages[messages:] + self.transport.edits[edits:]), first)
+        with self.database.read() as c:
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 3)
+            self.assertEqual(c.execute("SELECT COUNT(*) FROM continuation_pack_grants").fetchone()[0], 0)
 
     def test_result_updates_exact_checkout_without_browser_and_plain_reopen_preserves_it(self):
         order, confirm = self._open_live_checkout()
         checkout = self.app.ui.current("u1")
+        with self.database.read() as c:
+            choices = c.execute(
+                "SELECT amount_minor,public_token FROM payment_orders WHERE version_id=? ORDER BY amount_minor",
+                (order["version_id"],),
+            ).fetchall()
+        self.assertEqual([row["amount_minor"] for row in choices], [4900, 49000, 199000])
+        self.assertEqual(
+            set(checkout.context["checkout_hashes"]),
+            {hashlib.sha256(row["public_token"].encode()).hexdigest() for row in choices},
+        )
         self.app.handle(self.event("bot_started"))
         self.assertEqual(self.app.ui.current("u1"), checkout)
         self.assertTrue(confirm().accepted)
