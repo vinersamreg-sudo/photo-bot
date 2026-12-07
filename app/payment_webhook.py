@@ -172,10 +172,12 @@ class PaymentWebhookServer:
                     self._page(404, "Ссылка недоступна", "Проверьте ссылку и попробуйте снова.")
                     return True
                 video = owner.video
-                video_order = video.row(token=token) if video and len(token) == 32 else None
+                video_order = video.checkout_job(token) if video and len(token) == 32 else None
                 if video_order:
                     if kind == "checkout":
                         try:
+                            if video_order["token"] != token:
+                                raise ValueError("Superseded video checkout")
                             self._payment_form(token, video_order=video_order)
                         except ValueError:
                             self._page(410, "Ссылка недоступна", "Проверьте заказ в чате Ravuna.")

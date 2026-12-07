@@ -3,12 +3,13 @@ import tempfile
 import hashlib
 import base64
 import io
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
 import httpx
@@ -52,8 +53,12 @@ from app.max_ui_shell import parse_versioned_action
 from app.storage import PrivateStorage
 from app.watermark import WatermarkService
 from app.payments import PaymentError, build_payment_service
+from app.payment_webhook import PaymentWebhookServer
 from app.provider_context import ProviderContextService
 from app.provider_router import select_image_provider
+from app.video_export import available as video_export_available, validate_final
+from app.video_profiles import PROFILES
+from app.video_provider import VideoResult
 
 
 class Clock:
@@ -156,7 +161,6 @@ class MaxApplicationTests(TestCase):
             gemini_api_key="fixture-video",
         )
         self.app, payment = self.paid_application()
-        from unittest.mock import patch
         export_check = patch("app.video_orders.export_available", return_value=True)
         export_check.start()
         self.addCleanup(export_check.stop)
@@ -189,6 +193,83 @@ class MaxApplicationTests(TestCase):
         self.assertIsNotNone(payment.video)
         self.app.handle(self.event("bot_started"))
         self.assertEqual(self.app.ui.current("u1"), checkout)
+
+    @skipUnless(video_export_available(), "FFmpeg needed for the loopback video lifecycle")
+    def test_video_loopback_sandbox_from_max_to_delivered_mp4(self):
+        self.settings = replace(
+            self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+            video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60,
+            gemini_api_key="not-used",
+        )
+        self.app, payment = self.paid_application()
+        self.app.handle(self.event("bot_started"))
+        user = self.store.get("u1").user_id
+        before = self.demo.commerce.balance(user)
+        group = replace(self.event("message_callback", action="video:menu"), recipient_chat_type="chat")
+        self.app.handle(group)
+        self.assertNotEqual(self.app.ui.current("u1").screen, "video_menu")
+        self.callback("video:menu")
+        self.callback("video:kind:wb")
+        self.callback("video:agree")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.callback("video:preset")
+        self.callback("video:audio:silent")
+        with self.database.read() as conn:
+            order = conn.execute("SELECT * FROM video_jobs").fetchone()
+        initial = order
+        self.clock.advance(31 * 60)
+        self.callback("video:status:" + order["token"])
+        self.callback("video:renew:" + order["token"])
+        with self.database.read() as conn:
+            order = conn.execute("SELECT * FROM video_jobs").fetchone()
+        self.assertNotEqual(initial["invoice_id"], order["invoice_id"])
+
+        route = "/payments/robokassa/result"
+        listener = PaymentWebhookServer(payment, "127.0.0.1", 0, route, on_paid=Mock())
+        listener.start()
+        self.addCleanup(listener.stop)
+        local = f"http://127.0.0.1:{listener.bound_port}"
+        with httpx.Client(base_url=local, trust_env=False) as client:
+            self.assertEqual(client.get("/p/" + initial["token"]).status_code, 410)
+            form = client.get("/p/" + order["token"])
+            self.assertIn('name="OutSum" value="149.00"', form.text)
+            self.assertIn('name="IsTest" value="1"', form.text)
+            self.assertEqual(client.get("/payment/success/" + order["token"]).status_code, 200)
+            self.assertIsNone(payment.video.claim())
+            invoice, token = order["invoice_id"], order["token"]
+            signature = hashlib.sha256(f"149.00:{invoice}:two:Shp_order={token}".encode()).hexdigest()
+            message = {"InvId": str(invoice), "OutSum": "149.00", "Shp_order": token,
+                       "SignatureValue": signature}
+            for _ in range(2):
+                reply = client.post(route, data=message)
+                self.assertEqual(reply.text, f"OK{invoice}")
+            self.assertEqual(payment.video.row(invoice=invoice)["state"], "queued")
+
+        restarted = build_payment_service(self.app.settings, self.database, clock=self.clock)
+        self.addCleanup(restarted.provider.close)
+        restarted.video.recover()
+        raw = self.settings.data_dir / "video-synthetic-fixture.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=180x320:r=25",
+                        "-t", "6", "-c:v", "libx264", "-threads", "2", str(raw)],
+                       capture_output=True, check=True, timeout=30)
+        provider = Mock()
+        provider.generate.return_value = VideoResult(raw.read_bytes(), {}, 417024, 10)
+        restarted.video.generate_one(provider)
+        transport = Mock(return_value="local-max-file-message")
+        restarted.video.deliver_one(transport)
+        restarted.video.recover()
+        restarted.video.generate_one(provider)
+        restarted.video.deliver_one(transport)
+        provider.generate.assert_called_once()
+        transport.assert_called_once()
+        actor, delivered = transport.call_args.args
+        self.assertEqual(actor, "u1")
+        validate_final(delivered, PROFILES["wb-v1"], "silent")
+        self.assertEqual(restarted.video.row(invoice=invoice)["state"], "delivered")
+        self.assertEqual(self.demo.commerce.balance(user), before)
+        listener.on_paid.assert_not_called()
+        with self.database.read() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
 
     def test_medium_package_selection_account_repeat_and_replay(self):
         paid_app,payments=self.paid_application()

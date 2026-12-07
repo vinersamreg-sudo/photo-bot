@@ -41,6 +41,20 @@ pricing, video output costs about $0.417 for 6s or $0.556 for 8s, before
 input/thinking. There is no separate published price for its embedded audio.
 The worker reserves $0.60 / $0.80 respectively, so an Ozon sandbox checkout
 needs a daily budget of at least $0.80.
+Video checkout reserves capacity atomically before issuing a 30-minute link.
+Paid queue holds and unexpired checkout holds carry across UTC midnight;
+the daily spending limit also applies at generation time. A renewal (only
+if the customer has not paid) creates a separate invoice against the same
+job. A late signed ResultURL remains authoritative; two confirmed invoices
+are recorded for reconciliation without creating a second video entitlement.
+Unpaid source media and instructions are removed after the link expires plus
+24 hours, while the callback mapping remains. If the source is no longer
+available when a confirmed payment arrives, the order is held for support.
+The read-only private admin route `/video` lists order states, confirmed gross
+and refunds, metered expenses, operations without measured costs, and alerts.
+Problem notifications are sent only to a configured MAX owner in the sandbox;
+uncertain notification delivery remains visible in admin rather than being
+blindly re-sent. The video flow and delivery are restricted to the bot dialog.
 The sandbox reads the separately staged, rights-cleared demo MP4s from
 `data/video-demo`; no demo assets are deployed by this draft.
 

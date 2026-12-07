@@ -21,6 +21,8 @@ from app.video_provider import VideoProviderError
 
 TERMS_VERSION = "video-test-v1"
 MAX_INPUT_BYTES = 8 * 1024 * 1024
+PAYMENT_WINDOW = timedelta(minutes=30)
+UNPAID_MEDIA_GRACE = timedelta(hours=24)
 KINDS = {
     "archive": ("Оживление архивных фото", "Естественное моргание и мягкая улыбка без изменения лица."),
     "together": ("Оживление совместных фото", "Мягкая улыбка и естественное движение рядом."),
@@ -49,6 +51,25 @@ CREATE TABLE IF NOT EXISTS video_jobs (
 )
 """
 
+CHECKOUTS = """
+CREATE TABLE IF NOT EXISTS video_checkouts (
+    invoice_id INTEGER PRIMARY KEY, job_id TEXT NOT NULL REFERENCES video_jobs(id),
+    token TEXT UNIQUE NOT NULL, expires_at TEXT NOT NULL,
+    paid_at TEXT, provider_payment_digest TEXT, refunded_at TEXT, refund_evidence_sha256 TEXT
+)
+"""
+ALERTS = """
+CREATE TABLE IF NOT EXISTS video_alerts (
+    invoice_id INTEGER NOT NULL REFERENCES video_checkouts(invoice_id),
+    code TEXT NOT NULL, created_at TEXT NOT NULL, attempted_at TEXT, sent_at TEXT,
+    PRIMARY KEY(invoice_id,code)
+)
+"""
+
+
+class VideoCheckoutUnavailable(ValueError):
+    """No offer link may be issued without a valid local reservation."""
+
 
 def _now():
     return datetime.now(timezone.utc)
@@ -73,17 +94,39 @@ class VideoOrders:
             for name, default in (("profile", DEFAULT_PROFILE), ("audio_mode", "natural"), ("voice_text", "")):
                 if name not in existing:
                     con.execute(f"ALTER TABLE video_jobs ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
+            for name, kind in (("paid_invoice_id", "INTEGER"), ("source_purged_at", "TEXT")):
+                if name not in existing:
+                    con.execute(f"ALTER TABLE video_jobs ADD COLUMN {name} {kind}")
+            con.execute(CHECKOUTS)
+            con.execute(ALERTS)
+            con.execute("""INSERT OR IGNORE INTO video_checkouts
+                (invoice_id,job_id,token,expires_at,paid_at,provider_payment_digest,refunded_at)
+                SELECT invoice_id,id,token,expires_at,paid_at,provider_payment_digest,
+                       CASE WHEN state='refunded' THEN COALESCE(paid_at,created_at) END
+                FROM video_jobs""")
+            con.execute("UPDATE video_jobs SET paid_invoice_id=invoice_id WHERE paid_at IS NOT NULL AND paid_invoice_id IS NULL")
+            for name, profile in PROFILES.items():
+                con.execute("""UPDATE video_jobs SET reserved_micros=? WHERE profile=? AND reserved_micros=0
+                               AND state IN ('awaiting_payment','queued')""", (profile.reserve_micros, name))
             con.execute("CREATE INDEX IF NOT EXISTS idx_video_jobs_state ON video_jobs(state,created_at)")
+            con.execute("CREATE INDEX IF NOT EXISTS idx_video_checkouts_job ON video_checkouts(job_id)")
 
     def row(self, *, token=None, invoice=None):
         with self.db.read() as con:
             if token is not None:
                 return con.execute("SELECT * FROM video_jobs WHERE token=?", (token,)).fetchone()
-            return con.execute("SELECT * FROM video_jobs WHERE invoice_id=?", (invoice,)).fetchone()
+            return con.execute("""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                  WHERE c.invoice_id=?""", (invoice,)).fetchone()
 
     def owned(self, user_id, token):
-        row = self.row(token=token)
-        return row if row and row["user_id"] == user_id else None
+        with self.db.read() as con:
+            return con.execute("""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                  WHERE c.token=? AND j.user_id=?""", (token, user_id)).fetchone()
+
+    def checkout_job(self, token):
+        with self.db.read() as con:
+            return con.execute("""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                  WHERE c.token=?""", (token,)).fetchone()
 
     def _file(self, key: str, suffix: str) -> Path:
         if re.fullmatch(r"[a-f0-9]{32}", key) is None:
@@ -125,21 +168,71 @@ class VideoOrders:
                 if current["user_id"] != user_id:
                     raise ValueError("Unknown video source")
                 return current
+            self._require_capacity(con, now, profile)
             digest = hashlib.sha256(image.read_bytes()).hexdigest()
             invoice = self.new_invoice(con, now)
             token = secrets.token_hex(16)
             con.execute("""INSERT INTO video_jobs(id,user_id,kind,instruction,input_sha256,terms_version,agreed_at,
                 created_at,invoice_id,token,expires_at,price_minor,currency,merchant_hash,receipt_name,
-                profile,audio_mode,voice_text,state)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'awaiting_payment')""",
+                profile,audio_mode,voice_text,reserved_micros,state)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'awaiting_payment')""",
                 (source_key,user_id,kind,prompt,digest,TERMS_VERSION,agreed_at,now.isoformat(),
-                 invoice,token,(now+timedelta(minutes=30)).isoformat(),PRICE_MINOR,"RUB",
+                 invoice,token,(now+PAYMENT_WINDOW).isoformat(),PRICE_MINOR,"RUB",
                  hashlib.sha256(self.provider.merchant_login.encode()).hexdigest(),PROFILES[profile].receipt,
-                 profile,audio_mode,voice_text))
+                 profile,audio_mode,voice_text,PROFILES[profile].reserve_micros))
+            self._add_checkout(con, source_key, invoice, token, now)
             return con.execute("SELECT * FROM video_jobs WHERE id=?", (source_key,)).fetchone()
 
+    def _add_checkout(self, con, key, invoice, token, now):
+        con.execute("INSERT INTO video_checkouts(invoice_id,job_id,token,expires_at) VALUES(?,?,?,?)",
+                    (invoice, key, token, (now + PAYMENT_WINDOW).isoformat()))
+
+    def _committed(self, con, now):
+        # Carry unstarted holds across UTC days. Started jobs consume the day
+        # of the attempt; an ambiguous prior-day provider result blocks sales.
+        used = con.execute("""SELECT COALESCE(SUM(MAX(reserved_micros,COALESCE(cost_micros,0))),0)
+            FROM video_jobs WHERE start_day=? OR
+              (start_day IS NULL AND (state='queued' OR
+                (state='awaiting_payment' AND source_purged_at IS NULL AND expires_at>?)))""",
+            (now.date().isoformat(), now.isoformat())).fetchone()[0]
+        if con.execute("SELECT 1 FROM video_jobs WHERE state='review' AND start_day IS NOT NULL LIMIT 1").fetchone():
+            return None
+        return used
+
+    def _require_capacity(self, con, now, profile):
+        used = self._committed(con, now)
+        if (not self.settings.video_enabled or not self.settings.video_provider_enabled or not self.can_export(profile)
+                or used is None
+                or used + PROFILES[profile].reserve_micros > self.settings.video_daily_budget_cents * 10_000):
+            raise VideoCheckoutUnavailable("Video budget unavailable")
+
+    def renew(self, user_id, token):
+        now = self.clock()
+        with self.db.transaction() as con:
+            row = con.execute("""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                  WHERE c.token=? AND j.user_id=?""", (token, user_id)).fetchone()
+            if not row:
+                raise VideoCheckoutUnavailable("Unknown checkout")
+            if row["state"] != "awaiting_payment" or row["expires_at"] > now.isoformat():
+                return row
+            if (row["source_purged_at"] or not self._file(row["id"], ".jpg").is_file()
+                    or row["merchant_hash"] != hashlib.sha256(self.provider.merchant_login.encode()).hexdigest()):
+                raise VideoCheckoutUnavailable("Order must be recreated")
+            self._require_capacity(con, now, row["profile"])
+            invoice, token = self.new_invoice(con, now), secrets.token_hex(16)
+            self._add_checkout(con, row["id"], invoice, token, now)
+            con.execute("UPDATE video_jobs SET invoice_id=?,token=?,expires_at=? WHERE id=?",
+                        (invoice, token, (now + PAYMENT_WINDOW).isoformat(), row["id"]))
+            return con.execute("SELECT * FROM video_jobs WHERE id=?", (row["id"],)).fetchone()
+
     def form(self, row, origin):
-        if (row["state"] != "awaiting_payment" or row["expires_at"] <= self.clock().isoformat()
+        now = self.clock()
+        with self.db.read() as con:
+            row = con.execute("SELECT * FROM video_jobs WHERE token=?", (row["token"],)).fetchone()
+            used = self._committed(con, now)
+        if (not row or row["state"] != "awaiting_payment" or row["source_purged_at"]
+                or not row["reserved_micros"] or row["expires_at"] <= now.isoformat()
+                or used is None or used > self.settings.video_daily_budget_cents * 10_000
                 or not (self.settings.video_enabled and self.settings.video_provider_enabled
                         and self.can_export(row["profile"]))
                 or row["merchant_hash"] != hashlib.sha256(self.provider.merchant_login.encode()).hexdigest()):
@@ -152,8 +245,9 @@ class VideoOrders:
         ))
 
     def can_export(self, profile):
-        return (self.settings.video_daily_budget_cents * 10_000 >= PROFILES[profile].reserve_micros
-                and export_available())
+        return bool(self.settings.gemini_api_key
+                    and self.settings.video_daily_budget_cents * 10_000 >= PROFILES[profile].reserve_micros
+                    and export_available())
 
     def accept(self, values):
         """Only signed ResultURL may enqueue. Late valid callbacks still count."""
@@ -161,24 +255,46 @@ class VideoOrders:
             invoice = int(values.get("InvId", ""))
         except ValueError:
             return None
-        row = self.row(invoice=invoice)
-        if row is None:
+        with self.db.read() as con:
+            attempt = con.execute("""SELECT c.token,j.price_minor,j.merchant_hash FROM video_checkouts c
+                JOIN video_jobs j ON j.id=c.job_id WHERE c.invoice_id=?""", (invoice,)).fetchone()
+        if not attempt:
             return None
         notice = self.provider.parse_notification(values)
-        if not (notice.signature_valid and notice.invoice_id == invoice and notice.amount_minor == row["price_minor"]
-                and secrets.compare_digest(notice.public_token, row["token"])
-                and row["merchant_hash"] == hashlib.sha256(self.provider.merchant_login.encode()).hexdigest()):
+        if not (notice.signature_valid and notice.invoice_id == invoice and notice.amount_minor == attempt["price_minor"]
+                and secrets.compare_digest(notice.public_token, attempt["token"])
+                and attempt["merchant_hash"] == hashlib.sha256(self.provider.merchant_login.encode()).hexdigest()):
             return 400, "REJECTED"
         with self.db.transaction() as con:
-            con.execute("""UPDATE video_jobs SET paid_at=?,provider_payment_digest=?,state='queued'
-                           WHERE invoice_id=? AND paid_at IS NULL AND state='awaiting_payment'""",
-                        (self.clock().isoformat(), notice.event_digest, invoice))
+            now = self.clock().isoformat()
+            if not con.execute("""UPDATE video_checkouts SET paid_at=?,provider_payment_digest=?
+                                  WHERE invoice_id=? AND paid_at IS NULL""", (now, notice.event_digest, invoice)).rowcount:
+                return 200, f"OK{invoice}"
+            row = con.execute("""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                  WHERE c.invoice_id=?""", (invoice,)).fetchone()
+            if row["paid_at"]:
+                self._alert(con, invoice, "duplicate_payment", now)
+            else:
+                try:
+                    source_missing = row["source_purged_at"] or not self._file(row["id"], ".jpg").is_file()
+                except (OSError, ValueError):
+                    source_missing = True
+                code = "paid_source_unavailable" if source_missing else None
+                con.execute("""UPDATE video_jobs SET paid_at=?,paid_invoice_id=?,provider_payment_digest=?,state=?,reason=?
+                               WHERE id=? AND paid_at IS NULL""",
+                            (now, invoice, notice.event_digest, "review" if code else "queued", code, row["id"]))
+                if code:
+                    self._alert(con, invoice, code, now)
         return 200, f"OK{invoice}"
 
     def recover(self):
         with self.db.transaction() as con:
+            interrupted = con.execute("""SELECT paid_invoice_id,state FROM video_jobs
+                                         WHERE state IN ('running','sending')""").fetchall()
             con.execute("UPDATE video_jobs SET state='review',reason='interrupted' WHERE state='running'")
             con.execute("UPDATE video_jobs SET state='delivery_review',reason='interrupted' WHERE state='sending'")
+            for row in interrupted:
+                self._alert(con, row["paid_invoice_id"], "interrupted_" + row["state"], self.clock().isoformat())
 
     def claim(self):
         day = self.clock().date().isoformat()
@@ -189,7 +305,8 @@ class VideoOrders:
             # Unknown or unmetered operations retain their reservation.
             spent = con.execute("""SELECT COALESCE(SUM(MAX(reserved_micros,COALESCE(cost_micros,0))),0)
                   FROM video_jobs WHERE start_day=?""", (day,)).fetchone()[0]
-            unresolved = con.execute("SELECT 1 FROM video_jobs WHERE state IN ('running','review') LIMIT 1").fetchone()
+            unresolved = con.execute("""SELECT 1 FROM video_jobs WHERE state='running'
+                                       OR (state='review' AND start_day IS NOT NULL) LIMIT 1""").fetchone()
             if unresolved:
                 return None
             job = con.execute("""SELECT * FROM video_jobs WHERE state='queued' AND paid_at IS NOT NULL
@@ -253,8 +370,32 @@ class VideoOrders:
 
     def _failure(self, key, state, reason):
         with self.db.transaction() as con:
-            con.execute("UPDATE video_jobs SET state=?,reason=? WHERE id=? AND state IN ('running','sending')",
-                        (state, reason, key))
+            if con.execute("""UPDATE video_jobs SET state=?,reason=? WHERE id=?
+                              AND state IN ('running','sending')""", (state, reason, key)).rowcount:
+                invoice = con.execute("SELECT paid_invoice_id FROM video_jobs WHERE id=?", (key,)).fetchone()[0]
+                code = reason if re.fullmatch(r"[a-z0-9_]{1,60}", reason) else "video_failure"
+                self._alert(con, invoice, code, self.clock().isoformat())
+
+    @staticmethod
+    def _alert(con, invoice, code, now):
+        if invoice is not None:
+            con.execute("INSERT OR IGNORE INTO video_alerts(invoice_id,code,created_at) VALUES(?,?,?)",
+                        (invoice, code, now))
+
+    def alert_one(self, send):
+        """One outbound attempt. Unknown MAX acknowledgement stays visible in admin."""
+        with self.db.transaction() as con:
+            alert = con.execute("""SELECT invoice_id,code FROM video_alerts
+                                 WHERE attempted_at IS NULL ORDER BY created_at,invoice_id LIMIT 1""").fetchone()
+            if not alert:
+                return
+            key = (alert["invoice_id"], alert["code"])
+            con.execute("UPDATE video_alerts SET attempted_at=? WHERE invoice_id=? AND code=?",
+                        (self.clock().isoformat(), *key))
+        if send(*key):
+            with self.db.transaction() as con:
+                con.execute("UPDATE video_alerts SET sent_at=? WHERE invoice_id=? AND code=?",
+                            (self.clock().isoformat(), *key))
 
     def deliver_one(self, send):
         if not self.settings.video_enabled:
@@ -284,10 +425,19 @@ class VideoOrders:
             raise ValueError("Confirmed refund evidence is required")
         proof = hashlib.sha256(evidence.encode()).hexdigest()
         with self.db.transaction() as con:
-            return con.execute("""UPDATE video_jobs SET state='refunded',reason=?
-                                   WHERE invoice_id=? AND paid_at IS NOT NULL
-                                   AND state IN ('queued','failed','review','delivery_review')""",
-                               ("manual_refund:" + proof, invoice)).rowcount == 1
+            row = con.execute("""SELECT j.id,j.paid_invoice_id,j.state,c.refunded_at,c.paid_at
+                                FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                WHERE c.invoice_id=?""", (invoice,)).fetchone()
+            if not row or not row["paid_at"] or row["refunded_at"]:
+                return False
+            if invoice == row["paid_invoice_id"]:
+                if row["state"] not in {"queued", "failed", "review", "delivery_review"}:
+                    return False
+                con.execute("UPDATE video_jobs SET state='refunded',reason=? WHERE id=?",
+                            ("manual_refund:" + proof, row["id"]))
+            con.execute("UPDATE video_checkouts SET refunded_at=?,refund_evidence_sha256=? WHERE invoice_id=?",
+                        (self.clock().isoformat(), proof, invoice))
+            return True
 
     def recover_local_result(self, invoice, evidence):
         """Operator has established that the MP4 exists and has not reached MAX."""
@@ -296,7 +446,7 @@ class VideoOrders:
         proof = hashlib.sha256(evidence.encode()).hexdigest()
         with self.db.transaction() as con:
             row = con.execute(
-                """SELECT id,state,profile,audio_mode FROM video_jobs WHERE invoice_id=? AND paid_at IS NOT NULL
+                """SELECT id,state,profile,audio_mode FROM video_jobs WHERE paid_invoice_id=? AND paid_at IS NOT NULL
                    AND state IN ('review','delivery_review') AND delivery_message_id IS NULL""",
                 (invoice,),
             ).fetchone()
@@ -324,6 +474,14 @@ class VideoOrders:
         # Paid unresolved orders keep their input and any result until reconciliation.
         now = self.clock()
         with self.db.transaction() as con:
+            expired = con.execute("""SELECT id FROM video_jobs WHERE state='awaiting_payment' AND paid_at IS NULL
+                                     AND source_purged_at IS NULL AND expires_at<=?""",
+                                  ((now - UNPAID_MEDIA_GRACE).isoformat(),)).fetchall()
+            for row in expired:
+                self._file(row["id"], ".jpg").unlink(missing_ok=True)
+                # Keep only reconciliation metadata; late signed money movements must not vanish.
+                con.execute("""UPDATE video_jobs SET source_purged_at=?,instruction='',voice_text=''
+                               WHERE id=?""", (now.isoformat(), row["id"]))
             rows = con.execute("""SELECT id,created_at,delivered_at,state FROM video_jobs
                                  WHERE state IN ('delivered','refunded')""").fetchall()
             for row in rows:

@@ -2,7 +2,9 @@ import hashlib
 import json
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote_plus
 from unittest.mock import Mock, patch
@@ -11,11 +13,13 @@ import httpx
 from PIL import Image
 
 from app.config import Settings
+from app.admin_journal import AdminJournal, render_video_summary
 from app.database import Database
 from app.max_transport import MaxApiClient, MaxTransportError
 from app.payment_webhook import PaymentWebhookServer
 from app.payments import build_payment_service
 from app.video_export import VideoExportError
+from app.video_orders import VideoCheckoutUnavailable
 from app.video_profiles import PROFILES, generation_prompt, validate_audio
 from app.video_provider import GeminiOmni, VideoProviderError, VideoResult
 
@@ -34,6 +38,7 @@ class VideoPilotTests(unittest.TestCase):
         self.settings = Settings("", "fake", "test", self.base, payments_enabled=True,
                                  payment_provider="robokassa", robokassa_merchant_login="fixture",
                                  robokassa_password1="fixture-one", robokassa_password2="fixture-two",
+                                 gemini_api_key="not-used",
                                  video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60)
         self.settings.data_dir.mkdir()
         self.db = Database(self.settings.database_path)
@@ -42,6 +47,8 @@ class VideoPilotTests(unittest.TestCase):
                            VALUES('u','max','test-owner','now')""")
         self.pay = build_payment_service(self.settings, self.db)
         self.jobs = self.pay.video
+        self.now = datetime(2026, 12, 7, 23, 45, tzinfo=timezone.utc)
+        self.jobs.clock = lambda: self.now
         self.addCleanup(self.pay.provider.close)
         self.source = self.settings.data_dir / "synthetic.png"
         Image.new("RGB", (400, 400), "blue").save(self.source)
@@ -99,9 +106,9 @@ class VideoPilotTests(unittest.TestCase):
 
     def test_one_generation_delivery_and_budget(self):
         order = self.order()
-        another = self.order()
-        for row in (order, another):
-            self.jobs.accept(self.signed(row))
+        with self.assertRaises(VideoCheckoutUnavailable):
+            self.order()
+        self.jobs.accept(self.signed(order))
         adapter = Mock()
         adapter.generate.return_value = VideoResult(MP4, {"total_input_tokens": 10}, 420000, 2500)
         exporter = lambda source, target, _profile, _mode: target.write_bytes(source.read_bytes())
@@ -115,7 +122,7 @@ class VideoPilotTests(unittest.TestCase):
         sent.assert_called_once()
         with self.db.read() as con:
             states = {r[0] for r in con.execute("SELECT state FROM video_jobs")}
-        self.assertEqual(states, {"queued", "delivered"})
+        self.assertEqual(states, {"delivered"})
 
     def test_timeout_and_interrupted_delivery_never_replay(self):
         row = self.order()
@@ -146,15 +153,14 @@ class VideoPilotTests(unittest.TestCase):
         self.assertEqual(str(caught.exception), "http_503")
 
     def test_ozon_persists_receipt_audio_and_reserves_eight_seconds(self):
+        with self.assertRaises(VideoCheckoutUnavailable):
+            self.order("ozon", profile="ozon-portrait-v1")
+        self.jobs.settings = replace(self.settings, video_daily_budget_cents=160)
         order = self.order("ozon", profile="ozon-portrait-v1", audio_mode="voice",
                            voice_text="Начните утро с нашего кофе")
         self.assertIn("8 секунд, 3:4", order["receipt_name"])
         self.assertEqual(order["price_minor"], 14900)
-        with self.assertRaises(ValueError):
-            self.jobs.form(order, "https://ravuna.ru")
         self.jobs.accept(self.signed(order))
-        self.assertIsNone(self.jobs.claim())
-        self.jobs.settings = replace(self.settings, video_daily_budget_cents=80)
         form = self.jobs.form(self.order("ozon", profile="ozon-square-v1"), "https://ravuna.ru")
         receipt = json.loads(unquote_plus(dict(form.fields)["Receipt"]))
         self.assertIn("8 секунд, 1:1", receipt["items"][0]["name"])
@@ -182,6 +188,74 @@ class VideoPilotTests(unittest.TestCase):
             self.assertTrue(self.jobs.recover_local_result(order["invoice_id"], "checked local fixture"))
         self.assertEqual(self.jobs.row(invoice=order["invoice_id"])["state"], "generated")
         self.assertFalse(self.jobs._file(row["id"], ".raw.mp4").exists())
+
+    def test_concurrent_holds_and_midnight(self):
+        def place(_):
+            try:
+                return self.order()
+            except VideoCheckoutUnavailable:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            orders = [row for row in pool.map(place, range(2)) if row is not None]
+        self.assertEqual(len(orders), 1)
+        self.now += timedelta(minutes=16)
+        with self.assertRaises(VideoCheckoutUnavailable):
+            self.order()  # A still-active hold survives a date change.
+        self.now += timedelta(minutes=15)
+        self.assertIsNotNone(self.order())  # Expiry releases the hold without deleting payment history.
+        with self.assertRaises(VideoCheckoutUnavailable):
+            self.jobs.renew("u", orders[0]["token"])
+
+    def test_renew_late_duplicate_and_admin_totals(self):
+        old = self.order()
+        self.now += timedelta(minutes=31)
+        with self.assertRaises(VideoCheckoutUnavailable):
+            self.jobs.renew("other", old["token"])
+        new = self.jobs.renew("u", old["token"])
+        self.assertNotEqual(old["invoice_id"], new["invoice_id"])
+        self.assertEqual(old["id"], new["id"])
+        self.assertEqual(new["invoice_id"], self.jobs.renew("u", old["token"])["invoice_id"])
+        with self.assertRaises(ValueError):
+            self.jobs.form(old, "https://ravuna.ru")
+        for link in (old, old, new, new):
+            self.assertEqual(self.jobs.accept(self.signed(link)), (200, f"OK{link['invoice_id']}"))
+        row = self.jobs.row(invoice=new["invoice_id"])
+        self.assertEqual((row["paid_invoice_id"], row["state"]), (old["invoice_id"], "queued"))
+        notify = Mock(return_value="owner-ack")
+        self.jobs.alert_one(notify)
+        self.jobs.alert_one(notify)
+        notify.assert_called_once_with(new["invoice_id"], "duplicate_payment")
+        self.assertTrue(self.jobs.mark_manual_refund(new["invoice_id"], "provider sandbox fixture"))
+        self.assertEqual(self.jobs.row(invoice=old["invoice_id"])["state"], "queued")
+        summary = AdminJournal(self.settings.database_path, self.base).video_summary()
+        self.assertEqual((summary["payments"], summary["gross"], summary["refunds"]), (2, 29800, 14900))
+        output = render_video_summary(summary).decode()
+        self.assertIn("149,00 ₽", output)
+        self.assertNotIn(new["token"], output)
+
+    def test_expired_cleanup_keeps_late_resulturl_and_paid_right(self):
+        order = self.order()
+        source = self.jobs._file(order["id"], ".jpg")
+        self.now += timedelta(minutes=31)
+        self.jobs.purge_eligible_media()
+        self.assertTrue(source.exists())  # Short grace for deferred provider callbacks.
+        self.now += timedelta(days=1)
+        self.jobs.purge_eligible_media()
+        self.assertFalse(source.exists())
+        with self.assertRaises(VideoCheckoutUnavailable):
+            self.jobs.renew("u", order["token"])
+        self.assertEqual(self.jobs.accept(self.signed(order))[0], 200)
+        row = self.jobs.row(invoice=order["invoice_id"])
+        self.assertEqual((row["state"], row["instruction"]), ("review", ""))
+        self.assertTrue(row["paid_at"])
+        notify = Mock(side_effect=RuntimeError("ambiguous MAX"))
+        with self.assertRaises(RuntimeError):
+            self.jobs.alert_one(notify)
+        self.jobs.alert_one(notify)
+        notify.assert_called_once_with(order["invoice_id"], "paid_source_unavailable")
+        summary = AdminJournal(self.settings.database_path, self.base).video_summary()
+        self.assertIsNotNone(summary["alerts"][0]["attempted_at"])
+        self.assertIsNone(summary["alerts"][0]["sent_at"])
 
     def test_profile_safety_and_audio_prompt(self):
         wb = PROFILES["wb-v1"]

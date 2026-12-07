@@ -10,7 +10,7 @@ from pathlib import Path
 from app.max_adapter import Button
 from app.max_ui_shell import parse_versioned_action
 from app.max_transport import MaxTransportError
-from app.video_orders import KINDS, MAX_INPUT_BYTES, TERMS_VERSION
+from app.video_orders import KINDS, MAX_INPUT_BYTES, TERMS_VERSION, VideoCheckoutUnavailable
 from app.video_profiles import (AUDIO_LABELS, DEFAULT_PROFILE, PROFILE_CHOICES, PROFILES,
                                 validate_audio, voice_limit)
 from app.video_provider import GeminiOmni
@@ -41,9 +41,11 @@ class VideoFlow:
         actor = event.user_id
         _, action = parse_versioned_action(event.callback_payload or "")
         is_video_action = event.event_type == "message_callback" and action.startswith("video:")
-        if not self.allowed(actor):
+        if not self.allowed(actor) or event.recipient_chat_type not in {None, "dialog"}:
             return is_video_action  # Suppress old or forged video callbacks.
         current = self.app.ui.current(actor)
+        if current and current.screen.startswith("video_") and current.chat_id != event.chat_id:
+            return is_video_action
         try:
             if (event.event_type == "bot_started" and not event.start_payload and current
                     and current.chat_id == event.chat_id and current.screen.startswith("video_")):
@@ -159,6 +161,16 @@ class VideoFlow:
                 self._voice(actor, context)
             elif mode in AUDIO_LABELS:
                 self._checkout(actor, dialog, context, mode)
+        elif action.startswith("video:renew:") and current_step == "video_order":
+            token = action.rsplit(":", 1)[-1]
+            row = self.jobs.owned(dialog.user_id, token)
+            if row:
+                try:
+                    row = self.jobs.renew(dialog.user_id, token)
+                except VideoCheckoutUnavailable:
+                    self._present_order(actor, row, renew_failed=True)
+                else:
+                    self._present_order(actor, row)
         elif action.startswith("video:status:") and current_step in {"video_order", "video_orders"}:
             token = action.rsplit(":", 1)[-1]
             row = self.jobs.owned(dialog.user_id, token)
@@ -210,22 +222,38 @@ class VideoFlow:
                 and context.get("terms") == TERMS_VERSION):
             self.send(actor, "Видеогенерация выключена. Оплата недоступна.", (), "error")
             return
-        row = self.jobs.create(dialog.user_id, context["kind"], context["prompt"], context["source"],
-                               agreed_at=context.get("agreed"), profile=profile, audio_mode=mode, voice_text=voice)
+        try:
+            row = self.jobs.create(dialog.user_id, context["kind"], context["prompt"], context["source"],
+                                   agreed_at=context.get("agreed"), profile=profile, audio_mode=mode, voice_text=voice)
+        except VideoCheckoutUnavailable:
+            self.send(actor, "Сейчас нет свободного бюджета на новое видео. Оплата не открыта.",
+                      tuple(Button(label, "video:audio:" + code) for code, label in AUDIO_LABELS.items()),
+                      "audio", context)
+            return
         self._present_order(actor, row)
 
-    def _present_order(self, actor, row):
+    def _present_order(self, actor, row, *, renew_failed=False):
         token = row["token"]
         check = Button("Проверить оплату и видео", "video:status:" + token)
         if not row["paid_at"]:
-            active = (row["expires_at"] > self.jobs.clock().isoformat()
+            expired = row["expires_at"] <= self.jobs.clock().isoformat()
+            active = (not expired and not row["source_purged_at"]
                       and self.app.settings.video_provider_enabled and self.jobs.can_export(row["profile"]))
             buttons = (Button("Оплатить 149 ₽", self.app.payments._public_origin() + "/p/" + token), check)
             summary = f'{PROFILES[row["profile"]].description} · {AUDIO_LABELS[row["audio_mode"]]}'
-            self.send(actor, f"{summary}\nРазовая оплата, не подписка. "
-                      "После подтверждения видео запустится автоматически."
-                      if active else "Ссылка недоступна. Если деньги списались, не платите повторно.",
-                      buttons if active else (check,), "order")
+            if active:
+                self.send(actor, f"{summary}\nРазовая оплата, не подписка. "
+                          "После подтверждения видео запустится автоматически.", buttons, "order")
+            else:
+                message = "Ссылка недоступна. Если деньги списались, не платите повторно."
+                if row["source_purged_at"]:
+                    message += " Для нового заказа загрузите фото заново."
+                actions = (check,)
+                if expired and not row["source_purged_at"] and self.app.settings.video_provider_enabled:
+                    actions += (Button("Обновить ссылку, если не платили", "video:renew:" + token),)
+                if renew_failed:
+                    message += " Сейчас обновить её не удалось."
+                self.send(actor, message, actions, "order")
         else:
             status = {
                 "queued": "Оплата подтверждена. Видео в очереди.",
@@ -255,9 +283,13 @@ class VideoWorker:
     def _run(self):
         s = self.app.settings
         adapter = GeminiOmni(s.gemini_api_key) if s.video_provider_enabled and s.gemini_api_key else None
+        owner = min(s.max_owner_user_ids, default=None)
         next_retention = 0.0
         while not self.stop_event.is_set():
             try:
+                if owner and s.video_enabled:
+                    self.jobs.alert_one(lambda invoice, code: self.app.transport.send_message(
+                        owner, f"Ravuna Video · песочница. Счёт №{invoice}: {code}. Проверьте раздел видео в админке.", ()))
                 if time.monotonic() >= next_retention:
                     next_retention = time.monotonic() + 3600
                     self.jobs.purge_eligible_media()

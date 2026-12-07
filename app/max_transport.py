@@ -96,6 +96,7 @@ class MaxIncomingEvent:
     callback_id: Optional[str] = None
     callback_payload: Optional[str] = None
     start_payload: Optional[str] = None
+    recipient_chat_type: Optional[str] = None
 
 
 def _string_id(value: Any) -> Optional[str]:
@@ -154,6 +155,7 @@ def parse_update(update: dict[str, Any]) -> Optional[MaxIncomingEvent]:
             image_url=image_urls[0] if image_urls else None,
             image_urls=tuple(image_urls),
             image_attachment_count=image_attachment_count,
+            recipient_chat_type=_string_id(recipient.get("chat_type")),
         )
 
     if event_type == "message_callback":
@@ -173,6 +175,7 @@ def parse_update(update: dict[str, Any]) -> Optional[MaxIncomingEvent]:
             text=body.get("text"),
             callback_id=callback_id,
             callback_payload=callback.get("payload"),
+            recipient_chat_type=_string_id(recipient.get("chat_type")),
         )
     return None
 
