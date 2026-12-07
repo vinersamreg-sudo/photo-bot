@@ -121,8 +121,8 @@ class PaymentTests(TestCase):
         server=PaymentWebhookServer(self.service,'127.0.0.1',0,'/payments/robokassa/result')
         server.start();self.addCleanup(server.stop)
         base=f'http://127.0.0.1:{server.bound_port}'
-        for route,status in (('fail',303),('success',200)):
-            self.assertEqual(httpx.get(f'{base}/payment/{route}/{order.public_token}').status_code,status)
+        for route in ('fail','success'):
+            self.assertEqual(httpx.get(f'{base}/payment/{route}/{order.public_token}').status_code,200)
             self.assertEqual(self.demo.commerce.balance(self.user_id).available,0)
         self.assertEqual(self.medium_order('retry-after-fail').id,order.id)
         self.clock.advance(minutes=31)
@@ -268,7 +268,10 @@ class PaymentTests(TestCase):
         for _ in range(2):
             self.assertEqual(httpx.get(f"{base}/p/{order.public_token}").status_code, 200)
             self.assertEqual(httpx.get(f"{base}/payment/success/{order.public_token}").status_code, 200)
-        self.assertEqual(httpx.get(f"{base}/payment/fail/{order.public_token}?EMail=private@example.test&PAN=4111111111111111").status_code, 303)
+        failed = httpx.get(f"{base}/payment/fail/{order.public_token}?EMail=private@example.test&PAN=4111111111111111")
+        self.assertEqual(failed.status_code, 200)
+        self.assertNotIn("private@example.test", failed.text)
+        self.assertNotIn("4111111111111111", failed.text)
         with self.database.read() as connection:
             counts = dict(connection.execute("SELECT event_type,COUNT(*) FROM payment_audit WHERE actor_type='journey' GROUP BY event_type"))
             self.assertEqual(counts, {"checkout_created": 1, "payment_link_opened": 1, "payment_link_reopened": 1,
@@ -1601,8 +1604,20 @@ class PaymentTests(TestCase):
         returned = httpx.get(
             f"http://127.0.0.1:{server.bound_port}/payment/success/{order.public_token}"
         )
-        self.assertEqual(returned.status_code, 303)
-        self.assertIn(f"pay_{order.public_token}", returned.headers["location"])
+        late_fail = httpx.get(f"http://127.0.0.1:{server.bound_port}/payment/fail/{order.public_token}")
+        for page in (returned, late_fail):
+            self.assertEqual(page.status_code, 200)
+            self.assertNotIn("location", page.headers)
+            self.assertEqual(page.headers["cache-control"], "no-store")
+            self.assertEqual(page.headers["referrer-policy"], "no-referrer")
+            self.assertIn("Оплата подтверждена", page.text)
+            self.assertIn("Закройте окно оплаты", page.text)
+            self.assertIn(f'href="{self.settings.max_bot_url}"', page.text.split("<details>")[0])
+            self.assertNotIn("start=", page.text.split("<details>")[0])
+            self.assertNotIn("http-equiv", page.text)
+            self.assertNotIn("<script", page.text)
+            self.assertIn(f"start=pay_{order.public_token}", page.text)
+            self.assertNotIn("payfail_", page.text)
         duplicate = httpx.post(
             f"http://127.0.0.1:{server.bound_port}/payments/robokassa/result",
             data=self.signed_callback(order),
@@ -1824,7 +1839,7 @@ class PaymentTests(TestCase):
         self.assertEqual(status, "pending")
         self.assertEqual(webhooks, 0)
 
-    def test_browser_success_and_fail_redirects_never_confirm_payment(self) -> None:
+    def test_browser_success_and_fail_pages_never_confirm_payment(self) -> None:
         order = self.service.create_order(
             self.user_id, self.versions[0]["id"], "event-browser-redirect"
         )
@@ -1855,8 +1870,11 @@ class PaymentTests(TestCase):
         self.assertEqual(pending_return.status_code, 200)
         self.assertIn("Проверяем оплату", pending_return.text)
         failed_return = httpx.get(f"{base}/payment/fail/{order.public_token}")
-        self.assertEqual(failed_return.status_code, 303)
-        self.assertIn(f"payfail_{order.public_token}", failed_return.headers["location"])
+        self.assertEqual(failed_return.status_code, 200)
+        self.assertIn("не подтверждена", failed_return.text)
+        self.assertIn(f"payfail_{order.public_token}", failed_return.text)
+        self.assertNotIn("http-equiv", pending_return.text)
+        self.assertIn(f'href="/payment/success/{order.public_token}"', pending_return.text)
         self.assertEqual(httpx.get(f"{base}/p/{'0' * 32}").status_code, 404)
         self.assertEqual(
             httpx.get(f"{base}/payment-success.html").status_code,

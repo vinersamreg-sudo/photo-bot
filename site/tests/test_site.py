@@ -358,18 +358,18 @@ class RavunaSiteTests(unittest.TestCase):
     def test_payment_success_copy_does_not_treat_redirect_as_confirmation(self) -> None:
         html = self.pages["payment-success.html"]
         self.assertIn('data-payment-return="success"', html)
-        self.assertIn("<h1 id=\"payment-status-title\">Платёж принят</h1>", html)
-        self.assertIn("Мы проверяем подтверждение от платёжной системы", html)
-        self.assertIn("сам по себе не подтверждает оплату", html)
-        self.assertIn("Источником истины", html)
+        self.assertIn("Проверьте оплату в Ravuna", html)
+        self.assertIn("после подтверждения платёжной системы", html)
         self.assertIn("ResultURL", html)
-        self.assertIn("проверьте статус в Ravuna", html)
+        self.assertIn("сам по себе не подтверждает оплату", html)
+        self.assertIn("Закройте окно оплаты", html)
+        self.assertIn("не платите повторно", html)
 
     def test_payment_failed_copy_is_cautious_and_has_support(self) -> None:
         html = self.pages["payment-failed.html"]
         self.assertIn('data-payment-return="failed"', html)
-        self.assertIn("<h1 id=\"payment-status-title\">Оплата не завершена</h1>", html)
-        self.assertIn("Деньги не были подтверждены", html)
+        self.assertIn("Проверьте статус оплаты", html)
+        self.assertIn("не платите повторно", html)
         self.assertIn("не подтверждает, что списания точно не было", html)
         self.assertIn("операцию в приложении или выписке вашего банка", html)
         self.assertIn('href="mailto:viner-89@mail.ru"', html)

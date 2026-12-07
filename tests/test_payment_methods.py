@@ -52,14 +52,14 @@ class PaymentMethodsTests(TestCase):
 
     def test_both_amounts_have_three_repeated_fields_with_unchanged_signed_fields(self):
         unrestricted = self.provider()
-        selected = self.provider(parse_payment_methods("BankCard,SBP,SberPay"))
-        for amount, expected_sum in ((4900, "49.00"), (199000, "1990.00")):
+        selected = self.provider(parse_payment_methods("SBP,SberPay,TinkoffPay,BankCard"))
+        for amount, expected_sum in ((4900, "49.00"), (49000, "490.00"), (199000, "1990.00")):
             with self.subTest(amount=amount):
                 request = self.request(amount)
                 before = unrestricted.payment_form(request)
                 after = selected.payment_form(request)
-                repeated = (("PaymentMethods", "BankCard"), ("PaymentMethods", "SBP"),
-                            ("PaymentMethods", "SberPay"))
+                repeated = tuple(("PaymentMethods", alias) for alias in
+                                 ("SBP", "SberPay", "TinkoffPay", "BankCard"))
                 self.assertEqual(after.fields, before.fields + repeated)
                 self.assertEqual(dict(after.fields)["OutSum"], expected_sum)
                 self.assertEqual(after.signature_base_redacted, before.signature_base_redacted)

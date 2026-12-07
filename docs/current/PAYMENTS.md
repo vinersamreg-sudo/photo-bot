@@ -29,10 +29,14 @@
 
 1. Ravuna shows one payment offer for an explicit completed version, durable
    pending edit request or account top-up. Rendering the offer creates/reuses
-   one target-scoped PaymentIntent and PaymentOrder.
+   target-scoped PaymentIntent and PaymentOrder records.
 2. The package-specific pay button contains only Ravuna's short opaque URL
    `https://ravuna.ru/p/<opaque-token>`; no long provider URL or intermediate
    “link ready” screen is shown.
+   The single-screen tariff menu prepares one reusable unpaid order per
+   available tariff for the same target. All successful preparations render
+   as links on the first menu. A prepared order alone is not a checkout open
+   or a payment attempt; use `payment_link_opened` to count opened checkouts.
 3. The short endpoint resolves only an active owned order and returns an
    auto-submitted POST form to Robokassa. Provider parameters are hidden form
    fields, so the browser address bar does not contain the long signed query.
@@ -44,18 +48,25 @@
    exact package amount and persisted grant quantities.
 6. One transaction marks the order paid and grants exactly +2/+1, +22/+11 or +100/+50.
 7. Exactly one sale receipt/audit record is associated with the payment.
-8. The browser return opens Ravuna in MAX. A return before ResultURL shows
-   “Проверяем оплату…” and does not grant or consume anything.
+8. The first accepted ResultURL drives MAX independently of browser return.
+   In single-screen mode only the same checkout (token digest in UI context)
+   may be replaced. A busy, different or pre-upgrade screen is preserved;
+   an independent balance notice offers explicit target recovery when needed.
 
 An already-created pending MAX checkout exposes “Проверить оплату”; the ordinary
 purchase/zero-balance screen does not. It is a read-only lookup of the owned
 PaymentOrder and current ledgers: paid shows current balances, pending
 explains that provider confirmation has not arrived, and an expired checkout
 offers the existing owner-verified refresh action. This check never calls grant
-or delivery logic; ResultURL remains the only authoritative confirmation.
+or delivery logic; a separate explicit resume action can reopen the owned
+target if MAX delivery was missed. ResultURL remains the only confirmation.
 
 SuccessURL/FailURL browser handlers only read order state, append bounded journey
-diagnostics and redirect to MAX.
+diagnostics and show server state. Close the in-app window to resume the
+existing chat. The optional HTTPS link is a plain bot link, not a forced
+redirect. Only explicit recovery carries a start payload (MAX may ask to start).
+Static cabinet fallback pages cannot infer payment status. Browser hits are
+not evidence of chat delivery; absence of a hit is not evidence of failure.
 They never confirm a payment, change order state, grant credits or consume an
 entitlement. Confirmed `original_download` resumes the exact version and
 delivers its original; confirmed `processing_request` restores the exact saved
@@ -165,7 +176,7 @@ Aggregate reconciliation exposes `expired_checkout_events` and
 ### Optional checkout method restriction
 
 `ROBOKASSA_PAYMENT_METHODS=` (default) preserves the existing unrestricted form.
-The intended opt-in configuration is `BankCard,SBP,SberPay`; each configured
+The proposed opt-in configuration is `SBP,SberPay,TinkoffPay,BankCard`; each configured
 alias becomes a separate repeated `PaymentMethods` POST field, not a combined
 comma-separated provider value. The same setting applies to 49 ₽, 490 ₽ and
 1990 ₽ orders, including reopening a reusable invoice. Configured order is
@@ -173,7 +184,10 @@ preserved in transport; Robokassa may arrange the visible methods differently.
 This follows the official [payment interface](https://docs.robokassa.ru/ru/pay-interface)
 contract (`PaymentMethods` uses aliases from GetCurrencies).
 
-Only the reviewed case-sensitive aliases `BankCard`, `SBP`, `SberPay` are accepted.
+Only the reviewed case-sensitive aliases `BankCard`, `SBP`, `SberPay`, `TinkoffPay` are accepted.
+Check merchant GetCurrencies limits before activation. PaymentMethods wins
+over IncCurrLabel; do not mix DirectPayment with this multi-method flow.
+FX display, promotions and certificate notices remain provider-controlled.
 Unknown aliases, duplicates and empty elements within a nonempty list fail
 startup with a fixed safe error. This avoids silently ignoring an operator's
 restriction or sending an invalid form. Whitespace around aliases is ignored.

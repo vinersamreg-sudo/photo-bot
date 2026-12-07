@@ -3,7 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>Платёж принят — Ravuna AI</title>
+  <title>Проверка оплаты — Ravuna AI</title>
+  <meta name="referrer" content="no-referrer">
   <meta name="description" content="Страница возврата в Ravuna после успешного перехода из платёжной системы.">
   <link rel="canonical" href="https://ravuna.ru/payment-success.html">
   <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
@@ -23,15 +24,19 @@
     <section class="payment-status-card" aria-labelledby="payment-status-title">
       <div class="payment-status-icon payment-status-icon-success" aria-hidden="true">✓</div>
       <p class="eyebrow">Возврат из платёжной системы</p>
-      <h1 id="payment-status-title">Платёж принят</h1>
-      <p class="payment-status-lead">Мы проверяем подтверждение от платёжной системы. Не закрывайте Ravuna: пакет доступа Ravuna начисляется сразу после подтверждения оплаты.</p>
+      <h1 id="payment-status-title">Проверьте оплату в Ravuna</h1>
+      <p class="payment-status-lead">Закройте окно оплаты в MAX или переключитесь в чат Ravuna. Пакет начисляется после подтверждения платёжной системы.</p>
       <div class="payment-status-notice">
         <strong>Важно</strong>
-        <p>Возврат на эту страницу сам по себе не подтверждает оплату. Источником истины для Ravuna является ResultURL — отдельное серверное подтверждение от платёжной системы.</p>
+        <p>Возврат на эту страницу сам по себе не подтверждает оплату. Подтверждение может прийти не сразу.</p>
+        <details>
+          <summary>Как подтверждается платёж</summary>
+          <p>Robokassa отправляет подтверждение напрямую в Ravuna (ResultURL). Для начисления пакета не нужно держать эту страницу открытой.</p>
+        </details>
       </div>
-      <p>В пакет входят две обработки и один оригинал. Если пакет доступа Ravuna не начислился, вернитесь в MAX и проверьте статус в Ravuna. Подтверждение может прийти не сразу.</p>
+      <p>Если деньги списаны, не платите повторно. Проверьте баланс в чате.</p>
       <div class="payment-status-actions">
-        <a class="button button-primary" href="https://max.ru/se13572368_bot" target="_blank" rel="noopener noreferrer">Вернуться в Ravuna в MAX <span aria-hidden="true">↗</span></a>
+        <a class="button button-primary" href="https://max.ru/se13572368_bot" target="_blank" rel="noopener noreferrer">Открыть Ravuna в MAX</a>
         <a class="payment-status-link" href="/legal/payment-refund.html">Условия оплаты и возврата</a>
       </div>
     </section>
