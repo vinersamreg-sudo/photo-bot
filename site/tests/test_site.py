@@ -360,6 +360,7 @@ class RavunaSiteTests(unittest.TestCase):
         self.assertIn('data-payment-return="success"', html)
         self.assertIn("Проверьте оплату в Ravuna", html)
         self.assertIn("после подтверждения платёжной системы", html)
+        self.assertIn("ResultURL", html)
         self.assertIn("сам по себе не подтверждает оплату", html)
         self.assertIn("Закройте окно оплаты", html)
         self.assertIn("не платите повторно", html)
