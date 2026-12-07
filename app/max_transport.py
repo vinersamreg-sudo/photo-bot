@@ -701,7 +701,16 @@ class MaxApiClient:
         # A generic MP4 attachment keeps the downloadable original; do not
         # replay a send if MAX may already have delivered it.
         token = self.upload_file(file_path, "ravuna-video.mp4")
-        return self.send_message(platform_user_id, caption, (), file_token=token)
+        self._sleep(0.5)
+        try:
+            return self.send_message(platform_user_id, caption, (), file_token=token)
+        except MaxTransportError as exc:
+            # Only a definitive attachment rejection may be re-sent. A
+            # timeout or HTTP 5xx stays in operator review.
+            if exc.error_code != "attachment.not.ready" or exc.http_status != 400:
+                raise
+            self._sleep(1.0)
+            return self.send_message(platform_user_id, caption, (), file_token=token)
 
     def send_file(
         self,

@@ -10,6 +10,7 @@ from PIL import Image
 
 from app.config import Settings
 from app.database import Database
+from app.max_transport import MaxApiClient, MaxTransportError
 from app.payment_webhook import PaymentWebhookServer
 from app.payments import build_payment_service
 from app.video_provider import GeminiOmni, VideoProviderError, VideoResult
@@ -134,3 +135,19 @@ class VideoPilotTests(unittest.TestCase):
         self.assertEqual(posts, ["POST"])
         self.assertTrue(caught.exception.unknown)
         self.assertEqual(str(caught.exception), "http_503")
+
+    def test_delivery_retry_requires_definite_max_rejection(self):
+        client = MaxApiClient("fixture", "https://example.test")
+        self.addCleanup(client.close)
+        client.upload_file = Mock(return_value="fixture")
+        client._sleep = Mock()
+        client.send_message = Mock(side_effect=[
+            MaxTransportError("not ready", http_status=400, error_code="attachment.not.ready"),
+            "fixture-mid",
+        ])
+        self.assertEqual(client.send_video_file_once("owner", self.source, "fixture"), "fixture-mid")
+        self.assertEqual(client.send_message.call_count, 2)
+        client.send_message = Mock(side_effect=MaxTransportError("timeout", kind="timeout"))
+        with self.assertRaises(MaxTransportError):
+            client.send_video_file_once("owner", self.source, "fixture")
+        client.send_message.assert_called_once()

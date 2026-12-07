@@ -38,6 +38,7 @@ class PaymentWebhookServer:
         on_paid: Callable[[str], object] | None = None,
     ) -> None:
         self.service = service
+        self.video = getattr(service, "video", None)
         self.host = host
         self.port = port
         self.path = path
@@ -112,7 +113,7 @@ class PaymentWebhookServer:
 
             def _payment_form(self, token: str, *, video_order=None) -> None:
                 if video_order is not None:
-                    form = owner.service.video.form(video_order, owner.service._public_origin())
+                    form = owner.video.form(video_order, owner.service._public_origin())
                 else:
                     form = owner.service.payment_redirect_form(token)
                     order = owner.service.order_by_public_token(token)
@@ -170,7 +171,7 @@ class PaymentWebhookServer:
                 if "/" in token:
                     self._page(404, "Ссылка недоступна", "Проверьте ссылку и попробуйте снова.")
                     return True
-                video = owner.service.video
+                video = owner.video
                 video_order = video.row(token=token) if video and len(token) == 32 else None
                 if video_order:
                     if kind == "checkout":
@@ -287,7 +288,7 @@ class PaymentWebhookServer:
                     return
                 values.update(dict(parse_qsl(body, keep_blank_values=True)))
                 try:
-                    video_result = owner.service.video.accept(values) if owner.service.video else None
+                    video_result = owner.video.accept(values) if owner.video else None
                     if video_result is not None:
                         status, reply = video_result
                         payload = reply.encode("ascii")

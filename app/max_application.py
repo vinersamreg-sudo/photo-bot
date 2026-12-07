@@ -273,7 +273,7 @@ class MaxApplication:
         self.telemetry = TelemetryRecorder(database)
         self.payments = payment_service or build_payment_service(settings, database)
         self.video_flow = None
-        if self.payments.video is not None:
+        if getattr(self.payments, "video", None) is not None:
             from app.video_max import VideoFlow
 
             self.video_flow = VideoFlow(self)

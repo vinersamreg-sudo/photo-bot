@@ -63,7 +63,7 @@ def run_webhook(settings: Settings, stop_event: threading.Event) -> int:
                     on_paid=application.on_result_paid,
                 )
                 payment.start()
-            if application.payments.video is not None:
+            if getattr(getattr(application, "payments", None), "video", None) is not None:
                 from app.video_max import VideoWorker
 
                 video = VideoWorker(application)
@@ -168,7 +168,7 @@ def run_polling(settings: Settings, stop_event: threading.Event) -> int:
                     ),
                 )
                 payment_webhook.start()
-            if application is not None and application.payments.video is not None:
+            if getattr(getattr(application, "payments", None), "video", None) is not None:
                 from app.video_max import VideoWorker
 
                 video = VideoWorker(application)
