@@ -4,7 +4,14 @@ import re
 from dataclasses import dataclass
 
 
-PRICE_MINOR = 14_900
+PRICE_MINOR = 19_900
+
+
+def price_label(amount_minor=PRICE_MINOR):
+    rubles, kopecks = divmod(amount_minor, 100)
+    return f"{rubles},{kopecks:02d} ₽" if kopecks else f"{rubles} ₽"
+
+
 DEFAULT_PROFILE = "vertical-v1"
 AUDIO_LABELS = {
     "music": "Фоновая музыка",

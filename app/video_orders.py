@@ -7,6 +7,7 @@ import json
 import os
 import re
 import secrets
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -19,7 +20,8 @@ from app.video_profiles import DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PR
 from app.video_provider import VideoProviderError
 
 
-TERMS_VERSION = "video-test-v1"
+TERMS_VERSION = "video-test-v2"
+LEGACY_PRICE_MINOR = 14_900
 MAX_INPUT_BYTES = 8 * 1024 * 1024
 PAYMENT_WINDOW = timedelta(minutes=30)
 UNPAID_MEDIA_GRACE = timedelta(hours=24)
@@ -32,13 +34,13 @@ KINDS = {
     "ozon": ("Видеообложка для Ozon", "Плавный обзор товара без изменения его формы, цвета и упаковки."),
     "ad": ("Рекламные видео для бизнеса", "Короткий рекламный кадр без изменения внешнего вида предметов."),
 }
-SCHEMA = """
+SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS video_jobs (
     id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id),
     kind TEXT NOT NULL, instruction TEXT NOT NULL, input_sha256 TEXT NOT NULL,
     terms_version TEXT NOT NULL, agreed_at TEXT NOT NULL, created_at TEXT NOT NULL,
     invoice_id INTEGER UNIQUE NOT NULL, token TEXT UNIQUE NOT NULL,
-    expires_at TEXT NOT NULL, price_minor INTEGER NOT NULL CHECK(price_minor=14900),
+    expires_at TEXT NOT NULL, price_minor INTEGER NOT NULL CHECK(price_minor IN ({LEGACY_PRICE_MINOR},{PRICE_MINOR})),
     currency TEXT NOT NULL CHECK(currency='RUB'), merchant_hash TEXT NOT NULL,
     receipt_name TEXT NOT NULL, paid_at TEXT, provider_payment_digest TEXT,
     state TEXT NOT NULL CHECK(state IN ('awaiting_payment','queued','running','generated',
@@ -47,7 +49,7 @@ CREATE TABLE IF NOT EXISTS video_jobs (
     start_day TEXT, reserved_micros INTEGER NOT NULL DEFAULT 0,
     cost_micros INTEGER, usage_json TEXT, elapsed_ms INTEGER,
     profile TEXT NOT NULL DEFAULT 'vertical-v1', audio_mode TEXT NOT NULL DEFAULT 'natural',
-    voice_text TEXT NOT NULL DEFAULT ''
+    voice_text TEXT NOT NULL DEFAULT '', paid_invoice_id INTEGER, source_purged_at TEXT
 )
 """
 
@@ -88,7 +90,11 @@ class VideoOrders:
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.root.is_symlink() or self.root.resolve().parent != settings.data_dir.resolve():
             raise ValueError("Video media directory must be private")
-        with self.db.transaction() as con:
+        # SQLite table rebuild needs FK checks disabled on this one startup
+        # connection, outside the transaction. Recheck all video FKs before commit.
+        with closing(self.db.connect()) as con, con:
+            con.execute("PRAGMA foreign_keys=OFF")
+            con.execute("BEGIN IMMEDIATE")
             con.execute(SCHEMA)
             existing = {r[1] for r in con.execute("PRAGMA table_info(video_jobs)")}
             for name, default in (("profile", DEFAULT_PROFILE), ("audio_mode", "natural"), ("voice_text", "")):
@@ -97,6 +103,7 @@ class VideoOrders:
             for name, kind in (("paid_invoice_id", "INTEGER"), ("source_purged_at", "TEXT")):
                 if name not in existing:
                     con.execute(f"ALTER TABLE video_jobs ADD COLUMN {name} {kind}")
+            self._upgrade_price_constraint(con)
             con.execute(CHECKOUTS)
             con.execute(ALERTS)
             con.execute("""INSERT OR IGNORE INTO video_checkouts
@@ -110,6 +117,21 @@ class VideoOrders:
                                AND state IN ('awaiting_payment','queued')""", (profile.reserve_micros, name))
             con.execute("CREATE INDEX IF NOT EXISTS idx_video_jobs_state ON video_jobs(state,created_at)")
             con.execute("CREATE INDEX IF NOT EXISTS idx_video_checkouts_job ON video_checkouts(job_id)")
+            for table in ("video_jobs", "video_checkouts", "video_alerts"):
+                if con.execute(f"PRAGMA foreign_key_check({table})").fetchone():
+                    raise ValueError("Invalid video order relationships")
+
+    @staticmethod
+    def _upgrade_price_constraint(con):
+        ddl = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='video_jobs'").fetchone()[0]
+        if not re.search(rf"CHECK\s*\(\s*price_minor\s*=\s*{LEGACY_PRICE_MINOR}\s*\)", ddl, re.I):
+            return
+        con.execute(SCHEMA.replace("IF NOT EXISTS video_jobs", "video_jobs_repriced", 1))
+        columns = ",".join('"' + row[1].replace('"', '""') + '"'
+                           for row in con.execute("PRAGMA table_info(video_jobs)"))
+        con.execute(f"INSERT INTO video_jobs_repriced ({columns}) SELECT {columns} FROM video_jobs")
+        con.execute("DROP TABLE video_jobs")
+        con.execute("ALTER TABLE video_jobs_repriced RENAME TO video_jobs")
 
     def row(self, *, token=None, invoice=None):
         with self.db.read() as con:
@@ -213,6 +235,8 @@ class VideoOrders:
                                   WHERE c.token=? AND j.user_id=?""", (token, user_id)).fetchone()
             if not row:
                 raise VideoCheckoutUnavailable("Unknown checkout")
+            if row["state"] == "awaiting_payment" and row["price_minor"] != PRICE_MINOR:
+                raise VideoCheckoutUnavailable("Order must be recreated at the current price")
             if row["state"] != "awaiting_payment" or row["expires_at"] > now.isoformat():
                 return row
             if (row["source_purged_at"] or not self._file(row["id"], ".jpg").is_file()
@@ -230,7 +254,8 @@ class VideoOrders:
         with self.db.read() as con:
             row = con.execute("SELECT * FROM video_jobs WHERE token=?", (row["token"],)).fetchone()
             used = self._committed(con, now)
-        if (not row or row["state"] != "awaiting_payment" or row["source_purged_at"]
+        if (not row or row["price_minor"] != PRICE_MINOR
+                or row["state"] != "awaiting_payment" or row["source_purged_at"]
                 or not row["reserved_micros"] or row["expires_at"] <= now.isoformat()
                 or used is None or used > self.settings.video_daily_budget_cents * 10_000
                 or not (self.settings.video_enabled and self.settings.video_provider_enabled

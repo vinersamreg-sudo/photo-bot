@@ -11,14 +11,14 @@ from app.max_adapter import Button
 from app.max_ui_shell import parse_versioned_action
 from app.max_transport import MaxTransportError
 from app.video_orders import KINDS, MAX_INPUT_BYTES, TERMS_VERSION, VideoCheckoutUnavailable
-from app.video_profiles import (AUDIO_LABELS, DEFAULT_PROFILE, PROFILE_CHOICES, PROFILES,
-                                validate_audio, voice_limit)
+from app.video_profiles import (AUDIO_LABELS, DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES,
+                                price_label, validate_audio, voice_limit)
 from app.video_provider import GeminiOmni
 
 LOG = logging.getLogger(__name__)
 BACK = Button("← В главное меню", "nav:back:main")
 DEMO_NAME = {"archive": "archive", "together": "couple", "card": "new-year",
-             "shoot": "photoshoot", "wb": "marketplace", "ozon": "marketplace", "ad": "coffee"}
+             "shoot": "photoshoot", "wb": "wildberries", "ozon": "ozon", "ad": "coffee"}
 
 
 class VideoFlow:
@@ -98,7 +98,7 @@ class VideoFlow:
         current_step = current.screen if current else ""
         context = current.context if current else {}
         if action == "video:menu":
-            self.send(actor, "🎬 Создать видео · 149 ₽\nMP4 · 6 секунд, для Ozon — 8 секунд",
+            self.send(actor, f"🎬 Создать видео · {price_label()}\nMP4 · 6 секунд, для Ozon — 8 секунд",
                       (*[Button(title, "video:kind:" + code) for code, (title, _) in KINDS.items()],
                        Button("Мои заказы видео", "video:orders")),
                       "menu")
@@ -181,15 +181,16 @@ class VideoFlow:
     def _profile(self, actor, kind, profile):
         title, desc = KINDS[kind]
         media_root = self.app.settings.data_dir / "video-demo"
-        demo = media_root / (DEMO_NAME[kind] + "-demo.mp4")
+        demo_name = "ozon-square" if profile == "ozon-square-v1" else DEMO_NAME[kind]
+        demo = media_root / (demo_name + "-demo.mp4")
         if (not media_root.is_symlink() and demo.is_file() and not demo.is_symlink()
                 and demo.resolve().parent == media_root.resolve()):
             try:
                 self.app.transport.send_video_file_once(
-                    actor, demo, "Синтетический пример; параметры заказа указаны ниже.")
+                    actor, demo, f"Синтетический пример. Одно видео — {price_label()}.")
             except MaxTransportError:
                 LOG.info("Video demo temporarily unavailable")
-        self.send(actor, f"{title} · 149 ₽\n{PROFILES[profile].description}\n\n{desc}\n\n"
+        self.send(actor, f"{title} · {price_label()}\n{PROFILES[profile].description}\n\n{desc}\n\n"
                   "В тестовой среде используйте синтетическое фото без реальных людей. "
                   "Подтвердите, что вам 18+, у вас есть права на исходник и вы разрешаете "
                   "передачу этого синтетического исходника Google для создания видео.",
@@ -236,10 +237,16 @@ class VideoFlow:
         token = row["token"]
         check = Button("Проверить оплату и видео", "video:status:" + token)
         if not row["paid_at"]:
+            if row["price_minor"] != PRICE_MINOR:
+                self.send(actor, f"Старый счёт больше не открывается. Если деньги списались, не платите повторно. "
+                          f"Если оплаты не было, можно создать новый заказ за {price_label()}.",
+                          (check, Button("Новый видеозаказ", "video:menu")), "order")
+                return
             expired = row["expires_at"] <= self.jobs.clock().isoformat()
             active = (not expired and not row["source_purged_at"]
                       and self.app.settings.video_provider_enabled and self.jobs.can_export(row["profile"]))
-            buttons = (Button("Оплатить 149 ₽", self.app.payments._public_origin() + "/p/" + token), check)
+            buttons = (Button(f"Оплатить {price_label(row['price_minor'])}",
+                              self.app.payments._public_origin() + "/p/" + token), check)
             summary = f'{PROFILES[row["profile"]].description} · {AUDIO_LABELS[row["audio_mode"]]}'
             if active:
                 self.send(actor, f"{summary}\nРазовая оплата, не подписка. "

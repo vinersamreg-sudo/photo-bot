@@ -164,13 +164,33 @@ class MaxApplicationTests(TestCase):
         export_check = patch("app.video_orders.export_available", return_value=True)
         export_check.start()
         self.addCleanup(export_check.stop)
+        demos = self.settings.data_dir / "video-demo"
+        demos.mkdir()
+        for name in ("wildberries", "ozon-square"):
+            (demos / f"{name}-demo.mp4").touch()
+        fake_demo_send = patch.object(self.transport, "send_video_file_once", create=True)
+        sent = fake_demo_send.start()
+        self.addCleanup(fake_demo_send.stop)
+
+        def shown():
+            last_action = self.transport.timeline[-1][0]
+            screens = self.transport.edits if last_action == "edit_message" else self.transport.messages
+            return screens[-1][1:3]
+
         self.app.handle(self.event("bot_started"))
         self.assertIn("🎬 Создать видео", [b.text for b in self.transport.messages[-1][2]])
         self.callback("video:menu")
         self.assertEqual(self.app.ui.current("u1").screen, "video_menu")
+        self.assertIn("199 ₽", shown()[0])
+        self.callback("video:kind:wb")
+        sent.assert_called_once_with("u1", demos / "wildberries-demo.mp4", "Синтетический пример. Одно видео — 199 ₽.")
+        sent.reset_mock()
+        self.callback("video:menu")
         self.callback("video:kind:ozon")
         self.assertEqual(self.app.ui.current("u1").screen, "video_profile")
         self.callback("video:profile:ozon-square-v1")
+        self.assertIn("199 ₽", shown()[0])
+        sent.assert_called_once_with("u1", demos / "ozon-square-demo.mp4", "Синтетический пример. Одно видео — 199 ₽.")
         self.callback("video:agree")
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
         self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
@@ -185,8 +205,9 @@ class MaxApplicationTests(TestCase):
         with self.database.read() as conn:
             order = conn.execute("SELECT * FROM video_jobs").fetchone()
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
-        self.assertEqual(order["price_minor"], 14900)
-        self.assertEqual(order["terms_version"], "video-test-v1")
+        self.assertEqual(order["price_minor"], 19900)
+        self.assertEqual(order["terms_version"], "video-test-v2")
+        self.assertIn("Оплатить 199 ₽", [button.text for button in shown()[1]])
         self.assertEqual((order["profile"], order["audio_mode"]), ("ozon-square-v1", "voice"))
         self.assertIsNone(order["paid_at"])
         self.assertEqual(self.demo.commerce.balance(order["user_id"]).available, 2)
@@ -232,13 +253,13 @@ class MaxApplicationTests(TestCase):
         with httpx.Client(base_url=local, trust_env=False) as client:
             self.assertEqual(client.get("/p/" + initial["token"]).status_code, 410)
             form = client.get("/p/" + order["token"])
-            self.assertIn('name="OutSum" value="149.00"', form.text)
+            self.assertIn('name="OutSum" value="199.00"', form.text)
             self.assertIn('name="IsTest" value="1"', form.text)
             self.assertEqual(client.get("/payment/success/" + order["token"]).status_code, 200)
             self.assertIsNone(payment.video.claim())
             invoice, token = order["invoice_id"], order["token"]
-            signature = hashlib.sha256(f"149.00:{invoice}:two:Shp_order={token}".encode()).hexdigest()
-            message = {"InvId": str(invoice), "OutSum": "149.00", "Shp_order": token,
+            signature = hashlib.sha256(f"199.00:{invoice}:two:Shp_order={token}".encode()).hexdigest()
+            message = {"InvId": str(invoice), "OutSum": "199.00", "Shp_order": token,
                        "SignatureValue": signature}
             for _ in range(2):
                 reply = client.post(route, data=message)

@@ -17,6 +17,7 @@ from typing import Any, Optional
 from urllib.parse import quote, unquote, urlsplit
 
 from app.database import ReadOnlyDatabase
+from app.video_profiles import price_label
 
 
 SAMARA = timezone(timedelta(hours=4), name="SAMT")
@@ -346,6 +347,7 @@ def render_video_summary(stats: dict[str, Any]) -> bytes:
     spend = f"{stats['metered'] // 1_000_000}.{stats['metered'] % 1_000_000:06d}"
     return _page("Видеозаказы", "<main class='shell'><a class='back' href='/'>← Журнал фото</a>"
                  "<h1>Видеозаказы · песочница</h1>"
+                 f"<p>Тариф новых заказов: {price_label()} за видео.</p>"
                  f"<p>Заказов: {sum(stats['orders'].values())}; подтверждённых оплат: {stats['payments']}. "
                  f"Валовая выручка: {rub(stats['gross'])}; возвраты: {rub(stats['refunds'])}; "
                  f"после возвратов: {rub(stats['gross'] - stats['refunds'])}.</p>"

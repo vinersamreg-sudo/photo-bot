@@ -19,8 +19,8 @@ from app.max_transport import MaxApiClient, MaxTransportError
 from app.payment_webhook import PaymentWebhookServer
 from app.payments import build_payment_service
 from app.video_export import VideoExportError
-from app.video_orders import VideoCheckoutUnavailable
-from app.video_profiles import PROFILES, generation_prompt, validate_audio
+from app.video_orders import ALERTS, CHECKOUTS, KINDS, SCHEMA, VideoCheckoutUnavailable
+from app.video_profiles import DEFAULT_PROFILE, PROFILE_CHOICES, PROFILES, generation_prompt, validate_audio
 from app.video_provider import GeminiOmni, VideoProviderError, VideoResult
 
 
@@ -58,7 +58,7 @@ class VideoPilotTests(unittest.TestCase):
         return self.jobs.create("u", kind, "Gentle movement", key,
                                 agreed_at=self.jobs.clock().isoformat(), **options)
 
-    def signed(self, row, amount="149.00", token=None):
+    def signed(self, row, amount="199.00", token=None):
         invoice, token = row["invoice_id"], token or row["token"]
         sig = hashlib.sha256(f"{amount}:{invoice}:fixture-two:Shp_order={token}".encode()).hexdigest()
         return {"InvId": str(invoice), "OutSum": amount, "Shp_order": token, "SignatureValue": sig}
@@ -88,12 +88,12 @@ class VideoPilotTests(unittest.TestCase):
         url = f"http://127.0.0.1:{listener.bound_port}"
         token = order["token"]
         reply = httpx.get(f"{url}/p/{token}")
-        self.assertIn('name="OutSum" value="149.00"', reply.text)
+        self.assertIn('name="OutSum" value="199.00"', reply.text)
         self.assertIn("Receipt", reply.text)
         self.assertNotIn("package:", reply.text)
         self.assertEqual(httpx.get(f"{url}/payment/success/{token}").status_code, 200)
         self.assertIsNone(self.jobs.claim())
-        self.assertEqual(httpx.post(url+route, data=self.signed(order,"148.00")).status_code, 400)
+        self.assertEqual(httpx.post(url+route, data=self.signed(order, "149.00")).status_code, 400)
         self.assertEqual(httpx.post(url+route, data=self.signed(order, token="f"*32)).status_code, 400)
         for _ in range(2):
             self.assertEqual(httpx.post(url+route, data=self.signed(order)).text, f"OK{order['invoice_id']}")
@@ -159,11 +159,12 @@ class VideoPilotTests(unittest.TestCase):
         order = self.order("ozon", profile="ozon-portrait-v1", audio_mode="voice",
                            voice_text="Начните утро с нашего кофе")
         self.assertIn("8 секунд, 3:4", order["receipt_name"])
-        self.assertEqual(order["price_minor"], 14900)
+        self.assertEqual(order["price_minor"], 19900)
         self.jobs.accept(self.signed(order))
         form = self.jobs.form(self.order("ozon", profile="ozon-square-v1"), "https://ravuna.ru")
         receipt = json.loads(unquote_plus(dict(form.fields)["Receipt"]))
         self.assertIn("8 секунд, 1:1", receipt["items"][0]["name"])
+        self.assertEqual(receipt["items"][0]["sum"], 199)
         adapter = Mock()
         adapter.generate.return_value = VideoResult(MP4, {}, 560000, 5000)
         exporter = Mock(side_effect=VideoExportError("audio_missing_or_invalid"))
@@ -228,10 +229,66 @@ class VideoPilotTests(unittest.TestCase):
         self.assertTrue(self.jobs.mark_manual_refund(new["invoice_id"], "provider sandbox fixture"))
         self.assertEqual(self.jobs.row(invoice=old["invoice_id"])["state"], "queued")
         summary = AdminJournal(self.settings.database_path, self.base).video_summary()
-        self.assertEqual((summary["payments"], summary["gross"], summary["refunds"]), (2, 29800, 14900))
+        self.assertEqual((summary["payments"], summary["gross"], summary["refunds"]), (2, 39800, 19900))
         output = render_video_summary(summary).decode()
-        self.assertIn("149,00 ₽", output)
+        self.assertIn("Тариф новых заказов: 199 ₽", output)
+        self.assertIn("398,00 ₽", output)
+        self.assertIn("199,00 ₽", output)
         self.assertNotIn(new["token"], output)
+
+    def test_all_video_profiles_have_same_form_and_receipt_price(self):
+        self.jobs.settings = replace(self.settings, video_daily_budget_cents=1000)
+        for kind in KINDS:
+            for profile in PROFILE_CHOICES.get(kind, (DEFAULT_PROFILE,)):
+                with self.subTest(kind=kind, profile=profile):
+                    order = self.order(kind, profile=profile)
+                    fields = dict(self.jobs.form(order, "https://ravuna.ru").fields)
+                    self.assertEqual(order["price_minor"], 19900)
+                    self.assertEqual(fields["OutSum"], "199.00")
+                    self.assertEqual(fields["IsTest"], "1")
+                    self.assertEqual(json.loads(unquote_plus(fields["Receipt"]))["items"], [{
+                        "name": PROFILES[profile].receipt, "quantity": 1, "sum": 199.00, "tax": "none",
+                    }])
+
+    def test_legacy_sandbox_db_preserves_invoice_amount_and_relationships(self):
+        # Reconstruct the prior schema without touching a real sandbox DB.
+        with self.db.transaction() as con:
+            for table in ("video_alerts", "video_checkouts", "video_jobs"):
+                con.execute(f"DROP TABLE {table}")
+            con.execute(SCHEMA.replace("IN (14900,19900)", "=14900"))
+            con.execute(CHECKOUTS)
+            con.execute(ALERTS)
+        settings = replace(self.settings, video_daily_budget_cents=240)
+        self.jobs.settings = settings
+        with patch("app.video_orders.PRICE_MINOR", 14900), patch("app.video_orders.TERMS_VERSION", "video-test-v1"):
+            paid, pending = self.order(), self.order()
+        self.jobs.accept(self.signed(paid, "149.00"))
+        with self.db.transaction() as con:
+            con.execute("INSERT INTO video_alerts(invoice_id,code,created_at) VALUES(?,?,?)",
+                        (paid["invoice_id"], "fixture", self.now.isoformat()))
+
+        for _ in range(2):
+            restarted = build_payment_service(settings, self.db, clock=lambda: self.now)
+            self.addCleanup(restarted.provider.close)
+            self.jobs = restarted.video
+        self.assertEqual(self.jobs.row(invoice=paid["invoice_id"])["price_minor"], 14900)
+        self.assertEqual(self.jobs.row(invoice=paid["invoice_id"])["terms_version"], "video-test-v1")
+        with self.assertRaises(ValueError):
+            self.jobs.form(pending, "https://ravuna.ru")
+        self.now += timedelta(minutes=31)
+        with self.assertRaises(VideoCheckoutUnavailable):
+            self.jobs.renew("u", pending["token"])
+        self.assertEqual(self.jobs.accept(self.signed(pending))[0], 400)
+        self.assertEqual(self.jobs.accept(self.signed(pending, "149.00"))[0], 200)
+        self.assertEqual(self.jobs.accept(self.signed(pending, "149.00"))[0], 200)
+        new = self.order()
+        self.assertEqual(self.jobs.accept(self.signed(new))[0], 200)
+        summary = AdminJournal(self.settings.database_path, self.base).video_summary()
+        self.assertEqual((summary["payments"], summary["gross"]), (3, 49700))
+        self.assertEqual(summary["alerts"][0]["code"], "fixture")
+        with self.db.read() as con:
+            self.assertFalse(con.execute("PRAGMA foreign_key_check").fetchall())
+            self.assertEqual(con.execute("PRAGMA integrity_check").fetchone()[0], "ok")
 
     def test_expired_cleanup_keeps_late_resulturl_and_paid_right(self):
         order = self.order()

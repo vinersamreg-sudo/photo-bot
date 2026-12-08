@@ -16,7 +16,7 @@
 ## Provider configuration
 
 The Ravuna Video draft is test/sandbox/owner-only and disabled by default.
-Its 149 ₽ invoice uses the shared invoice allocator, a separate video_jobs
+Its 199 ₽ invoice uses the shared invoice allocator, a separate video_jobs
 table and signed ResultURL; it never grants or consumes photo credits.
 The provider switch and budget default to off/zero. No production deployment
 or Google approval is implied. Interrupted generation/delivery is held for
@@ -26,7 +26,11 @@ record a refund already confirmed by the payment provider in the sandbox.
 The result has no Ravuna overlay; the exporter does not attempt to remove SynthID.
 Video can reuse only unlocked gallery originals, without consuming another right.
 The versioned profile selects duration, the receipt item, the expense reserve
-and export limits; the price is always 149 ₽. Default and Wildberries orders
+and export limits; all new orders cost 199 ₽, including both Ozon formats and
+Wildberries. Checkout, receipt and signed callback use the stored invoice
+amount. Legacy 149 ₽ sandbox invoices are not reopened or renewed; valid late
+callbacks are reconciled at their original amount without changing paid records.
+Default and Wildberries orders
 are 6 seconds at 720×1280 (9:16); Wildberries exports at 25 fps and at most
 50 MB. Ozon video covers use 8 seconds, no padding, and at most 20 MB.
 Use 900×1200 (3:4) by default; 1080×1080 (1:1) is only for a category where
@@ -56,7 +60,9 @@ Problem notifications are sent only to a configured MAX owner in the sandbox;
 uncertain notification delivery remains visible in admin rather than being
 blindly re-sent. The video flow and delivery are restricted to the bot dialog.
 The sandbox reads the separately staged, rights-cleared demo MP4s from
-`data/video-demo`; no demo assets are deployed by this draft.
+`data/video-demo`; Wildberries and the two Ozon formats use separate files.
+No demo assets are deployed by this draft. The future owner-only live check is
+one 199 ₽ purchase after a separate release GO; no live payment is authorized here.
 
 - Provider: Robokassa.
 - Production mode uses SHA-256.
