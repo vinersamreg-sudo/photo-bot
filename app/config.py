@@ -94,6 +94,10 @@ class Settings:
     robokassa_payment_methods: tuple[str, ...] = ()
     video_enabled: bool = False
     video_provider_enabled: bool = False
+    video_production_pilot: bool = False
+    video_production_owner_user_id: str = ""
+    video_gemini_api_key: str = field(default="", repr=False)
+    video_real_photo_policy_sha256: str = ""
     video_daily_budget_cents: int = 0
     robokassa_sandbox_duplicate_probe: bool = False
     robokassa_sandbox_order_baseline: int = 0
@@ -515,6 +519,10 @@ def load_settings(
     return Settings(
         video_enabled=_boolean(values, "RAVUNA_VIDEO_ENABLED", False),
         video_provider_enabled=_boolean(values, "RAVUNA_VIDEO_PROVIDER_ENABLED", False),
+        video_production_pilot=_boolean(values, "RAVUNA_VIDEO_PRODUCTION_PILOT", False),
+        video_production_owner_user_id=values.get("RAVUNA_VIDEO_PRODUCTION_OWNER_USER_ID", "").strip(),
+        video_gemini_api_key=values.get("RAVUNA_VIDEO_GEMINI_API_KEY", "").strip(),
+        video_real_photo_policy_sha256=values.get("RAVUNA_VIDEO_REAL_PHOTO_POLICY_SHA256", "").strip(),
         video_daily_budget_cents=max(0, int(values.get("RAVUNA_VIDEO_DAILY_BUDGET_CENTS", "0") or "0")),
         openai_api_key=values.get("OPENAI_API_KEY", "").strip(),
         openai_image_model=image_model,

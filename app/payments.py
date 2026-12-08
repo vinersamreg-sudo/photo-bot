@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -35,6 +36,8 @@ from app.robokassa import (
     RobokassaProvider,
     RobokassaRefundRequest,
 )
+
+LOG = logging.getLogger(__name__)
 
 
 class PaymentError(RuntimeError):
@@ -298,17 +301,24 @@ class PaymentService:
             database, clock, paid_retention_days=settings.paid_retention_days
         )
         self.video = None
-        # This PR is an isolated sandbox pilot. Production intentionally cannot
-        # instantiate the video flow even if a flag is accidentally set.
-        if settings.app_env == "test" and settings.robokassa_mode == "sandbox" and provider:
+        from app.video_orders import VideoOrders, video_environment
+        from app.video_privacy import load_policy
+
+        environment = video_environment(settings, provider)
+        if environment:
             with database.read() as connection:
                 exists = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='video_jobs'"
                 ).fetchone()
-            if settings.video_enabled or exists:
-                from app.video_orders import VideoOrders
-
-                self.video = VideoOrders(database, settings, provider, _next_provider_invoice_id, clock)
+            provision = (settings.video_enabled if environment == "sandbox"
+                         else settings.video_production_pilot and load_policy(settings))
+            if provision or exists:
+                try:
+                    self.video = VideoOrders(database, settings, provider, _next_provider_invoice_id, clock)
+                except (OSError, sqlite3.Error, ValueError):
+                    if environment != "live":
+                        raise
+                    LOG.error("Video pilot storage unavailable: reconcile outstanding video invoices; photo payments remain active")
 
     def _audit(
         self,

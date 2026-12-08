@@ -3,6 +3,7 @@ import tempfile
 import hashlib
 import base64
 import io
+import json
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -154,6 +155,55 @@ class FakeMaxTransport:
 
 
 class MaxApplicationTests(TestCase):
+    def test_video_real_photo_requires_separate_consents_before_upload_and_checkout(self):
+        self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        policy = json.dumps({"revision": "fixture", "recipient": "Fixture provider", "countries": "Fixture region",
+                             "processing_notice": "Fixture processing", "transfer_notice": "Fixture transfer",
+                             "offer_revision": "fixture-offer-v1", "offer_notice": "Fixture offer",
+                             "withdrawal_contact": "Fixture contact", "subjects": ["self_adult"],
+                             "live_pilot_approved": True, "approval_reference": "fixture"}).encode()
+        (self.settings.data_dir / "video-transfer-policy.json").write_bytes(policy)
+        self.settings = replace(
+            self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+            app_env="production", robokassa_mode="production", robokassa_production_approved=True,
+            max_owner_user_ids=("u1", "u2"), video_production_owner_user_id="u1", video_production_pilot=True,
+            video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60,
+            video_gemini_api_key="fixture-video", video_real_photo_policy_sha256=hashlib.sha256(policy).hexdigest(),
+        )
+        self.app, payment = self.paid_application()
+        export_check = patch("app.video_orders.export_available", return_value=True)
+        export_check.start()
+        self.addCleanup(export_check.stop)
+        self.app.handle(self.event("bot_started"))
+        self.callback("video:menu")
+        self.callback("video:kind:archive")
+        self.assertFalse(self.app.video_flow.allowed("u2"))
+        self.callback("video:agree")  # The old sandbox shortcut is ignored.
+        self.assertEqual(self.app.ui.current("u1").screen, "video_agree")
+        self.callback("video:real")
+        self.callback("video:subject:self_adult")
+        self.callback("video:rights")
+        self.callback("video:transfer")  # Does not skip the processing consent.
+        self.assertEqual(self.app.ui.current("u1").screen, "video_processing")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.assertEqual(self.transport.downloaded_urls, [])
+        self.callback("video:processing")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_transfer")
+        self.callback("video:transfer")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_offer")
+        self.callback("video:offer")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.callback("video:preset")
+        self.callback("video:audio:silent")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_order")
+        with self.database.read() as conn:
+            order = conn.execute("SELECT * FROM video_jobs").fetchone()
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
+        self.assertEqual((order["terms_version"], order["price_minor"]), ("video-real-v1", 19900))
+        self.assertTrue(payment.video.transfer_allowed(order))
+        self.callback("video:revoke:" + order["token"])
+        self.assertFalse(payment.video.transfer_allowed(payment.video.row(token=order["token"])))
+
     def test_sandbox_video_menu_to_single_checkout_without_taking_photo_credits(self):
         self.settings = replace(
             self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,

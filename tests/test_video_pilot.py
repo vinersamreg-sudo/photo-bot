@@ -19,7 +19,8 @@ from app.max_transport import MaxApiClient, MaxTransportError
 from app.payment_webhook import PaymentWebhookServer
 from app.payments import build_payment_service
 from app.video_export import VideoExportError
-from app.video_orders import ALERTS, CHECKOUTS, KINDS, SCHEMA, VideoCheckoutUnavailable
+from app.video_orders import ALERTS, CHECKOUTS, KINDS, SCHEMA, VideoCheckoutUnavailable, normalized_source
+from app.video_privacy import REAL_TERMS_VERSION
 from app.video_profiles import DEFAULT_PROFILE, PROFILE_CHOICES, PROFILES, generation_prompt, validate_audio
 from app.video_provider import GeminiOmni, VideoProviderError, VideoResult
 
@@ -62,6 +63,187 @@ class VideoPilotTests(unittest.TestCase):
         invoice, token = row["invoice_id"], token or row["token"]
         sig = hashlib.sha256(f"{amount}:{invoice}:fixture-two:Shp_order={token}".encode()).hexdigest()
         return {"InvId": str(invoice), "OutSum": amount, "Shp_order": token, "SignatureValue": sig}
+
+    def real_policy(self, reviewed=None, subject="self_adult", live=False):
+        policy = json.dumps({"revision": "fixture-v1", "recipient": "Fixture provider",
+                             "countries": "Fixture region", "processing_notice": "Fixture processing",
+                             "transfer_notice": "Fixture transfer", "withdrawal_contact": "Fixture contact",
+                             "offer_revision": "fixture-offer-v1", "offer_notice": "Fixture offer",
+                             "subjects": [subject], "reviewed_sources": reviewed or {},
+                             "live_pilot_approved": live, "approval_reference": "test fixture"}).encode()
+        (self.settings.data_dir / "video-transfer-policy.json").write_bytes(policy)
+        digest = hashlib.sha256(policy).hexdigest()
+        self.jobs.settings = replace(self.settings, video_real_photo_policy_sha256=digest,
+                                     max_owner_user_ids=("test-owner",))
+        stamp = self.now.isoformat()
+        return {"revision": "fixture-v1", "policy_sha256": digest, "subject": subject,
+                "buyer_adult_at": stamp, "rights_at": stamp, "processing_at": stamp, "transfer_at": stamp,
+                "offer_revision": "fixture-offer-v1", "offer_at": stamp}
+
+    def live_settings(self):
+        return replace(self.jobs.settings, app_env="production", robokassa_mode="production",
+                       robokassa_production_approved=True, video_production_pilot=True,
+                       max_owner_user_ids=("test-owner", "other-owner"), video_production_owner_user_id="test-owner",
+                       video_gemini_api_key="fake-video-key", max_single_screen_ui_enabled=True,
+                       max_poll_observe_only=False, payment_webhook_enabled=True, payment_webhook_listener_enabled=True)
+
+    def live_service(self, settings):
+        service = build_payment_service(settings, self.db, clock=lambda: self.now)
+        self.addCleanup(service.provider.close)
+        return service
+
+    def test_live_pilot_is_owner_only_one_order_and_one_generation(self):
+        sandbox = self.order()
+        proof = self.real_policy(live=True)
+        live = self.live_settings()
+        service = self.live_service(live)
+        self.jobs = service.video
+        self.assertTrue(self.jobs.production and self.jobs.live_access())
+        self.assertIsNone(self.jobs.accept(self.signed(sandbox)))
+        self.assertIsNone(self.jobs.checkout_job(sandbox["token"]))
+        with self.assertRaises(ValueError):
+            self.order()  # No sandbox shortcut in production.
+        with self.db.transaction() as con:
+            con.execute("INSERT INTO users(id,platform,platform_user_id,created_at) VALUES('u2','max','other-owner','now')")
+        key = self.jobs.save_source(self.source)
+        with self.assertRaises(ValueError):
+            self.jobs.create("u2", "archive", "Fixture", key, agreed_at=self.now.isoformat(), transfer_consent=proof)
+        def place(_):
+            try:
+                return self.order(transfer_consent=proof)
+            except VideoCheckoutUnavailable:
+                return None
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            created = [row for row in pool.map(place, range(2)) if row is not None]
+        self.assertEqual(len(created), 1)
+        row = created[0]
+        fields = dict(self.jobs.form(row, "https://ravuna.ru").fields)
+        self.assertEqual(fields["OutSum"], "199.00")
+        self.assertNotIn("IsTest", fields)
+        self.assertEqual(json.loads(unquote_plus(fields["Receipt"]))["items"][0]["sum"], 199)
+        self.assertIsNone(self.jobs.owned("u2", row["token"]))
+        route = "/payments/robokassa/result"
+        listener = PaymentWebhookServer(service, "127.0.0.1", 0, route, on_paid=Mock())
+        listener.start()
+        self.addCleanup(listener.stop)
+        with httpx.Client(base_url=f"http://127.0.0.1:{listener.bound_port}", trust_env=False) as client:
+            form = client.get("/p/" + row["token"])
+            self.assertIn('name="OutSum" value="199.00"', form.text)
+            self.assertNotIn('name="IsTest"', form.text)
+            self.assertEqual(client.get("/payment/success/" + row["token"]).status_code, 200)
+            self.assertIsNone(self.jobs.claim())
+            self.assertEqual(client.post(route, data=self.signed(row, "149.00")).status_code, 400)
+            for _ in range(2):
+                self.assertEqual(client.post(route, data=self.signed(row)).text, f"OK{row['invoice_id']}")
+        listener.on_paid.assert_not_called()
+        no_sales = self.live_service(replace(live, video_enabled=False)).video
+        with self.assertRaises(ValueError):
+            no_sales.form(row, "https://ravuna.ru")
+        provider = Mock()
+        provider.generate.return_value = VideoResult(MP4, {}, 420000, 2500)
+        exporter = lambda source, target, _profile, _audio: target.write_bytes(source.read_bytes())
+        no_sales.generate_one(provider, exporter=exporter)
+        no_sales.recover()
+        no_sales.generate_one(provider, exporter=exporter)
+        provider.generate.assert_called_once()
+        transport = Mock(return_value="fixture-delivery")
+        no_sales.deliver_one(transport)
+        no_sales.deliver_one(transport)
+        self.assertEqual(transport.call_args.args[0], "test-owner")
+        transport.assert_called_once()
+        self.now += timedelta(days=1)
+        self.jobs = self.live_service(live).video
+        self.assertIsNone(place(None))
+        with self.assertRaises(VideoCheckoutUnavailable):
+            self.jobs.renew("u", row["token"])
+        stats = AdminJournal(self.settings.database_path, self.base).video_summary()
+        self.assertEqual((stats["live"], stats["gross"], stats["payments"], stats["metered"]), (True, 19900, 1, 420000))
+        with self.db.read() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM continuation_pack_grants").fetchone()[0], 0)
+
+    def test_live_pilot_preserves_late_signed_payment_after_disabling_every_video_flag(self):
+        proof = self.real_policy(live=True)
+        live = self.live_settings()
+        self.jobs = self.live_service(live).video
+        row = self.order(transfer_consent=proof)
+        stopped = self.live_service(replace(live, video_enabled=False, video_production_pilot=False,
+                                            video_provider_enabled=False, video_real_photo_policy_sha256="")).video
+        self.assertTrue(stopped.production)
+        with self.assertRaises(ValueError):
+            stopped.form(row, "https://ravuna.ru")
+        for _ in range(2):
+            self.assertEqual(stopped.accept(self.signed(row)), (200, f"OK{row['invoice_id']}"))
+        state = stopped.row(invoice=row["invoice_id"])
+        self.assertEqual(state["state"], "review")
+        self.assertTrue(state["paid_at"])
+        self.assertIsNone(stopped.claim())
+
+    def test_live_pilot_no_provision_with_unconfirmed_transfer_rules(self):
+        self.real_policy(live=False)
+        service = build_payment_service(self.live_settings(), Database(self.base / "fresh.sqlite3"))
+        self.addCleanup(service.provider.close)
+        self.assertIsNone(service.video)
+
+    def test_real_photo_checkout_requires_all_consents_and_reviewed_guardian_source(self):
+        # No real image: exercise the real-photo path with a synthetic fixture.
+        key = self.jobs.save_source(self.source)
+        digest = hashlib.sha256(normalized_source(self.source)).hexdigest()
+        self.assertEqual(digest, hashlib.sha256(self.jobs._file(key, ".jpg").read_bytes()).hexdigest())
+        proof = self.real_policy(subject="guardian")
+        def place(consent):
+            return self.jobs.create("u", "archive", "Fixture", key, agreed_at=self.now.isoformat(),
+                                    transfer_consent=consent)
+        with self.assertRaises(ValueError):
+            place(proof)
+        proof = self.real_policy({digest: "guardian"}, subject="guardian")
+        for field in ("buyer_adult_at", "rights_at", "processing_at", "transfer_at", "offer_at"):
+            incomplete = dict(proof)
+            incomplete.pop(field)
+            with self.assertRaises(ValueError):
+                place(incomplete)
+        row = place(proof)
+        self.assertEqual(row["terms_version"], REAL_TERMS_VERSION)
+        self.assertEqual(json.loads(row["transfer_consent"]), proof)
+        self.assertEqual(dict(self.jobs.form(row, "https://ravuna.ru").fields)["OutSum"], "199.00")
+        self.assertFalse(self.jobs.revoke_transfer("other", row["token"]))
+        self.assertTrue(self.jobs.revoke_transfer("u", row["token"]))
+        with self.assertRaises(ValueError):
+            self.jobs.form(row, "https://ravuna.ru")
+        self.assertEqual(self.jobs.accept(self.signed(row)), (200, f"OK{row['invoice_id']}"))
+        self.assertEqual(self.jobs.accept(self.signed(row)), (200, f"OK{row['invoice_id']}"))
+        order = self.jobs.row(invoice=row["invoice_id"])
+        self.assertTrue(order["paid_at"])
+        self.assertEqual((order["state"], order["reason"]), ("review", "transfer_blocked"))
+        provider = Mock()
+        self.jobs.generate_one(provider, exporter=Mock())
+        provider.generate.assert_not_called()
+
+    def test_real_photo_rechecks_pinned_policy_before_gemini(self):
+        proof = self.real_policy()
+        row = self.order(transfer_consent=proof)
+        self.assertEqual(self.jobs.accept(self.signed(row))[0], 200)
+        self.assertEqual(self.jobs.row(invoice=row["invoice_id"])["state"], "queued")
+        policy = self.settings.data_dir / "video-transfer-policy.json"
+        policy.write_bytes(policy.read_bytes() + b"\n")
+        provider = Mock()
+        self.jobs.generate_one(provider, exporter=Mock())
+        provider.generate.assert_not_called()
+        self.assertEqual(self.jobs.row(invoice=row["invoice_id"])["state"], "review")
+
+    def test_real_photo_runs_once_with_valid_consent_and_resulturl(self):
+        proof = self.real_policy()
+        row = self.order(transfer_consent=proof)
+        provider = Mock()
+        provider.generate.return_value = VideoResult(MP4, {}, 420000, 2500)
+        exporter = lambda source, target, _profile, _audio: target.write_bytes(source.read_bytes())
+        self.jobs.generate_one(provider, exporter=exporter)
+        provider.generate.assert_not_called()
+        for _ in range(2):
+            self.assertEqual(self.jobs.accept(self.signed(row))[0], 200)
+            self.jobs.generate_one(provider, exporter=exporter)
+        provider.generate.assert_called_once()
+        self.assertEqual(self.jobs.row(invoice=row["invoice_id"])["state"], "generated")
 
     def test_production_and_disabled_mount_nothing(self):
         for s in (replace(self.settings, app_env="production"),
@@ -266,6 +448,8 @@ class VideoPilotTests(unittest.TestCase):
         with self.db.transaction() as con:
             con.execute("INSERT INTO video_alerts(invoice_id,code,created_at) VALUES(?,?,?)",
                         (paid["invoice_id"], "fixture", self.now.isoformat()))
+            con.execute("ALTER TABLE video_jobs DROP COLUMN transfer_consent")
+            con.execute("ALTER TABLE video_jobs DROP COLUMN transfer_revoked_at")
 
         for _ in range(2):
             restarted = build_payment_service(settings, self.db, clock=lambda: self.now)

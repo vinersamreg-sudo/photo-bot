@@ -1,8 +1,9 @@
-"""Isolated test-only video checkout and durable queue; no photo ledger writes."""
+"""Isolated video checkout and durable queue; no photo ledger writes."""
 
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -16,6 +17,7 @@ from PIL import Image, ImageOps
 
 from app.robokassa import RobokassaPaymentRequest
 from app.video_export import VideoExportError, available as export_available, export_video, validate_final
+from app.video_privacy import REAL_TERMS_VERSION, load_policy, permits, pilot_owner
 from app.video_profiles import DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES, generation_prompt, validate_audio
 from app.video_provider import VideoProviderError
 
@@ -49,7 +51,9 @@ CREATE TABLE IF NOT EXISTS video_jobs (
     start_day TEXT, reserved_micros INTEGER NOT NULL DEFAULT 0,
     cost_micros INTEGER, usage_json TEXT, elapsed_ms INTEGER,
     profile TEXT NOT NULL DEFAULT 'vertical-v1', audio_mode TEXT NOT NULL DEFAULT 'natural',
-    voice_text TEXT NOT NULL DEFAULT '', paid_invoice_id INTEGER, source_purged_at TEXT
+    voice_text TEXT NOT NULL DEFAULT '', paid_invoice_id INTEGER, source_purged_at TEXT,
+    transfer_consent TEXT, transfer_revoked_at TEXT,
+    live_pilot_slot INTEGER CHECK(live_pilot_slot IS NULL OR live_pilot_slot=1)
 )
 """
 
@@ -77,16 +81,44 @@ def _now():
     return datetime.now(timezone.utc)
 
 
+def normalized_source(source: Path) -> bytes:
+    """One encoding for review and runtime; no EXIF or extra copy on disk."""
+    if source.is_symlink() or not source.is_file() or source.stat().st_size > MAX_INPUT_BYTES:
+        raise ValueError("Video source is unavailable")
+    with Image.open(source) as picture:
+        if picture.width * picture.height > 16_000_000 or picture.format not in {"JPEG", "PNG", "WEBP"}:
+            raise ValueError("Unsupported video source format")
+        clean = ImageOps.exif_transpose(picture).convert("RGB")
+        clean.thumbnail((1440, 1440))
+        with io.BytesIO() as data:
+            clean.save(data, format="JPEG", quality=90)
+            return data.getvalue()
+
+
+def video_environment(settings, provider):
+    if not provider or provider.mode != settings.robokassa_mode:
+        return None
+    if settings.app_env == "test" and provider.mode == "sandbox":
+        return "sandbox"
+    if (settings.app_env == "production" and provider.mode == "production"
+            and settings.payment_provider == "robokassa" and settings.robokassa_production_approved):
+        return "live"
+    return None
+
+
 class VideoOrders:
     def __init__(self, database, settings, provider, invoice_allocator, clock=_now):
-        if settings.app_env != "test" or settings.robokassa_mode != "sandbox":
-            raise ValueError("Video payments may only be mounted in the isolated sandbox")
+        environment = video_environment(settings, provider)
+        if not environment:
+            raise ValueError("Unsupported video payment environment")
+        self.production = environment == "live"
+        self._scope = "j.live_pilot_slot=1" if self.production else "j.live_pilot_slot IS NULL"
         self.db = database
         self.settings = settings
         self.provider = provider
         self.new_invoice = invoice_allocator
         self.clock = clock
-        self.root = settings.data_dir / "video-pilot"
+        self.root = settings.data_dir / ("video-live-pilot" if self.production else "video-pilot")
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         if self.root.is_symlink() or self.root.resolve().parent != settings.data_dir.resolve():
             raise ValueError("Video media directory must be private")
@@ -100,7 +132,9 @@ class VideoOrders:
             for name, default in (("profile", DEFAULT_PROFILE), ("audio_mode", "natural"), ("voice_text", "")):
                 if name not in existing:
                     con.execute(f"ALTER TABLE video_jobs ADD COLUMN {name} TEXT NOT NULL DEFAULT '{default}'")
-            for name, kind in (("paid_invoice_id", "INTEGER"), ("source_purged_at", "TEXT")):
+            for name, kind in (("paid_invoice_id", "INTEGER"), ("source_purged_at", "TEXT"),
+                               ("transfer_consent", "TEXT"), ("transfer_revoked_at", "TEXT"),
+                               ("live_pilot_slot", "INTEGER CHECK(live_pilot_slot IS NULL OR live_pilot_slot=1)")):
                 if name not in existing:
                     con.execute(f"ALTER TABLE video_jobs ADD COLUMN {name} {kind}")
             self._upgrade_price_constraint(con)
@@ -116,6 +150,7 @@ class VideoOrders:
                 con.execute("""UPDATE video_jobs SET reserved_micros=? WHERE profile=? AND reserved_micros=0
                                AND state IN ('awaiting_payment','queued')""", (profile.reserve_micros, name))
             con.execute("CREATE INDEX IF NOT EXISTS idx_video_jobs_state ON video_jobs(state,created_at)")
+            con.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_video_live_pilot_slot ON video_jobs(live_pilot_slot)")
             con.execute("CREATE INDEX IF NOT EXISTS idx_video_checkouts_job ON video_checkouts(job_id)")
             for table in ("video_jobs", "video_checkouts", "video_alerts"):
                 if con.execute(f"PRAGMA foreign_key_check({table})").fetchone():
@@ -136,19 +171,34 @@ class VideoOrders:
     def row(self, *, token=None, invoice=None):
         with self.db.read() as con:
             if token is not None:
-                return con.execute("SELECT * FROM video_jobs WHERE token=?", (token,)).fetchone()
-            return con.execute("""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
-                                  WHERE c.invoice_id=?""", (invoice,)).fetchone()
+                return con.execute(f"SELECT j.* FROM video_jobs j WHERE j.token=? AND {self._scope}", (token,)).fetchone()
+            return con.execute(f"""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                   WHERE c.invoice_id=? AND {self._scope}""", (invoice,)).fetchone()
 
     def owned(self, user_id, token):
         with self.db.read() as con:
-            return con.execute("""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
-                                  WHERE c.token=? AND j.user_id=?""", (token, user_id)).fetchone()
+            return con.execute(f"""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                   WHERE c.token=? AND j.user_id=? AND {self._scope}""", (token, user_id)).fetchone()
 
     def checkout_job(self, token):
         with self.db.read() as con:
-            return con.execute("""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
-                                  WHERE c.token=?""", (token,)).fetchone()
+            return con.execute(f"""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                   WHERE c.token=? AND {self._scope}""", (token,)).fetchone()
+
+    def recent(self, user_id):
+        with self.db.read() as con:
+            return con.execute(f"""SELECT j.token,j.kind,j.created_at FROM video_jobs j
+                                   WHERE j.user_id=? AND {self._scope} ORDER BY j.created_at DESC LIMIT 5""",
+                               (user_id,)).fetchall()
+
+    def live_access(self):
+        s = self.settings
+        return bool(self.production and s.video_production_pilot and pilot_owner(s) and load_policy(s)
+                    and s.payments_enabled and s.payment_webhook_enabled and s.payment_webhook_listener_enabled
+                    and s.max_single_screen_ui_enabled and not s.max_poll_observe_only)
+
+    def provider_key(self):
+        return self.settings.video_gemini_api_key if self.production else self.settings.gemini_api_key
 
     def _file(self, key: str, suffix: str) -> Path:
         if re.fullmatch(r"[a-f0-9]{32}", key) is None:
@@ -162,22 +212,25 @@ class VideoOrders:
         return self._file(uuid4().hex, ".upload")
 
     def save_source(self, source: Path) -> str:
-        if (source.is_symlink() or not source.is_file() or source.stat().st_size > MAX_INPUT_BYTES
-                or not source.resolve().is_relative_to(self.settings.data_dir.resolve())):
+        if not source.resolve().is_relative_to(self.settings.data_dir.resolve()):
             raise ValueError("Video source is unavailable")
+        clean = normalized_source(source)
         key = uuid4().hex
-        with Image.open(source) as picture:
-            if picture.width * picture.height > 16_000_000 or picture.format not in {"JPEG", "PNG", "WEBP"}:
-                raise ValueError("Unsupported video source format")
-            clean = ImageOps.exif_transpose(picture).convert("RGB")
-            clean.thumbnail((1440, 1440))
-            with self._file(key, ".jpg").open("xb") as file:
-                clean.save(file, format="JPEG", quality=90)
+        with self._file(key, ".jpg").open("xb") as file:
+            file.write(clean)
         return key
 
+    def validate_real_source(self, key, proof):
+        path = self._file(key, ".jpg")
+        if permits(self.settings, proof, hashlib.sha256(path.read_bytes()).hexdigest()):
+            return True
+        path.unlink()  # A just-created private scratch copy, never the original.
+        return False
+
     def create(self, user_id, kind, prompt, source_key, *, agreed_at,
-               profile=DEFAULT_PROFILE, audio_mode="natural", voice_text=""):
+               profile=DEFAULT_PROFILE, audio_mode="natural", voice_text="", transfer_consent=None):
         if (not self.settings.video_enabled or not agreed_at or kind not in KINDS
+                or (self.production and (not self.live_access() or transfer_consent is None))
                 or not prompt.strip() or len(prompt) > 400
                 or profile not in PROFILE_CHOICES.get(kind, (DEFAULT_PROFILE,))):
             raise ValueError("Invalid video checkout")
@@ -185,23 +238,36 @@ class VideoOrders:
         image = self._file(source_key, ".jpg")
         now = self.clock()
         with self.db.transaction() as con:
-            current = con.execute("SELECT * FROM video_jobs WHERE id=?", (source_key,)).fetchone()
+            current = con.execute(f"SELECT j.* FROM video_jobs j WHERE j.id=? AND {self._scope}", (source_key,)).fetchone()
             if current:
-                if current["user_id"] != user_id:
+                if (current["user_id"] != user_id or
+                        (current["terms_version"] == REAL_TERMS_VERSION) != (transfer_consent is not None)):
                     raise ValueError("Unknown video source")
                 return current
+            if self.production and con.execute("SELECT 1 FROM video_jobs WHERE live_pilot_slot=1").fetchone():
+                raise VideoCheckoutUnavailable("The one live pilot order already exists")
             self._require_capacity(con, now, profile)
             digest = hashlib.sha256(image.read_bytes()).hexdigest()
+            terms = TERMS_VERSION
+            proof = None
+            if transfer_consent is not None:
+                if not self._is_real_photo_owner(con, user_id) or not permits(self.settings, transfer_consent, digest):
+                    raise ValueError("Real photo release not authorized")
+                terms = REAL_TERMS_VERSION
+                proof = json.dumps({key: transfer_consent[key] for key in (
+                    "subject", "revision", "policy_sha256", "buyer_adult_at", "rights_at", "processing_at", "transfer_at",
+                    "offer_revision", "offer_at",
+                )}, separators=(",", ":"))
             invoice = self.new_invoice(con, now)
             token = secrets.token_hex(16)
             con.execute("""INSERT INTO video_jobs(id,user_id,kind,instruction,input_sha256,terms_version,agreed_at,
                 created_at,invoice_id,token,expires_at,price_minor,currency,merchant_hash,receipt_name,
-                profile,audio_mode,voice_text,reserved_micros,state)
-                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'awaiting_payment')""",
-                (source_key,user_id,kind,prompt,digest,TERMS_VERSION,agreed_at,now.isoformat(),
+                profile,audio_mode,voice_text,reserved_micros,transfer_consent,live_pilot_slot,state)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'awaiting_payment')""",
+                (source_key,user_id,kind,prompt,digest,terms,agreed_at,now.isoformat(),
                  invoice,token,(now+PAYMENT_WINDOW).isoformat(),PRICE_MINOR,"RUB",
                  hashlib.sha256(self.provider.merchant_login.encode()).hexdigest(),PROFILES[profile].receipt,
-                 profile,audio_mode,voice_text,PROFILES[profile].reserve_micros))
+                 profile,audio_mode,voice_text,PROFILES[profile].reserve_micros,proof,1 if self.production else None))
             self._add_checkout(con, source_key, invoice, token, now)
             return con.execute("SELECT * FROM video_jobs WHERE id=?", (source_key,)).fetchone()
 
@@ -212,12 +278,12 @@ class VideoOrders:
     def _committed(self, con, now):
         # Carry unstarted holds across UTC days. Started jobs consume the day
         # of the attempt; an ambiguous prior-day provider result blocks sales.
-        used = con.execute("""SELECT COALESCE(SUM(MAX(reserved_micros,COALESCE(cost_micros,0))),0)
-            FROM video_jobs WHERE start_day=? OR
+        used = con.execute(f"""SELECT COALESCE(SUM(MAX(reserved_micros,COALESCE(cost_micros,0))),0)
+            FROM video_jobs j WHERE {self._scope} AND (start_day=? OR
               (start_day IS NULL AND (state='queued' OR
-                (state='awaiting_payment' AND source_purged_at IS NULL AND expires_at>?)))""",
+                (state='awaiting_payment' AND source_purged_at IS NULL AND expires_at>?))))""",
             (now.date().isoformat(), now.isoformat())).fetchone()[0]
-        if con.execute("SELECT 1 FROM video_jobs WHERE state='review' AND start_day IS NOT NULL LIMIT 1").fetchone():
+        if con.execute(f"SELECT 1 FROM video_jobs j WHERE {self._scope} AND state='review' AND start_day IS NOT NULL LIMIT 1").fetchone():
             return None
         return used
 
@@ -229,14 +295,18 @@ class VideoOrders:
             raise VideoCheckoutUnavailable("Video budget unavailable")
 
     def renew(self, user_id, token):
+        if self.production:
+            raise VideoCheckoutUnavailable("A live pilot invoice cannot be renewed")
         now = self.clock()
         with self.db.transaction() as con:
-            row = con.execute("""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
-                                  WHERE c.token=? AND j.user_id=?""", (token, user_id)).fetchone()
+            row = con.execute(f"""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                   WHERE c.token=? AND j.user_id=? AND {self._scope}""", (token, user_id)).fetchone()
             if not row:
                 raise VideoCheckoutUnavailable("Unknown checkout")
             if row["state"] == "awaiting_payment" and row["price_minor"] != PRICE_MINOR:
                 raise VideoCheckoutUnavailable("Order must be recreated at the current price")
+            if not self.transfer_allowed(row, connection=con):
+                raise VideoCheckoutUnavailable("Transfer is not authorized")
             if row["state"] != "awaiting_payment" or row["expires_at"] > now.isoformat():
                 return row
             if (row["source_purged_at"] or not self._file(row["id"], ".jpg").is_file()
@@ -252,9 +322,10 @@ class VideoOrders:
     def form(self, row, origin):
         now = self.clock()
         with self.db.read() as con:
-            row = con.execute("SELECT * FROM video_jobs WHERE token=?", (row["token"],)).fetchone()
+            row = con.execute(f"SELECT j.* FROM video_jobs j WHERE j.token=? AND {self._scope}", (row["token"],)).fetchone()
             used = self._committed(con, now)
-        if (not row or row["price_minor"] != PRICE_MINOR
+        if (not row or row["price_minor"] != PRICE_MINOR or not self.transfer_allowed(row)
+                or (self.production and not self.live_access())
                 or row["state"] != "awaiting_payment" or row["source_purged_at"]
                 or not row["reserved_micros"] or row["expires_at"] <= now.isoformat()
                 or used is None or used > self.settings.video_daily_budget_cents * 10_000
@@ -270,9 +341,46 @@ class VideoOrders:
         ))
 
     def can_export(self, profile):
-        return bool(self.settings.gemini_api_key
+        return bool(self.provider_key()
                     and self.settings.video_daily_budget_cents * 10_000 >= PROFILES[profile].reserve_micros
                     and export_available())
+
+    def _is_real_photo_owner(self, connection, user_id):
+        actor = connection.execute("SELECT platform_user_id FROM users WHERE id=? AND platform='max'",
+                                   (user_id,)).fetchone()
+        return actor is not None and actor[0] == pilot_owner(self.settings)
+
+    def transfer_allowed(self, row, *, connection=None):
+        if row["terms_version"] != REAL_TERMS_VERSION:
+            return (not self.production and row["terms_version"] in ("video-test-v1", TERMS_VERSION)
+                    and row["transfer_consent"] is None)
+        if not row["transfer_consent"] or row["transfer_revoked_at"]:
+            return False
+        try:
+            proof = json.loads(row["transfer_consent"])
+        except (ValueError, TypeError):
+            return False
+        if not permits(self.settings, proof, row["input_sha256"]):
+            return False
+        if connection is not None:
+            return self._is_real_photo_owner(connection, row["user_id"])
+        with self.db.read() as con:
+            return self._is_real_photo_owner(con, row["user_id"])
+
+    def revoke_transfer(self, user_id, token):
+        with self.db.transaction() as con:
+            row = con.execute(f"""SELECT j.* FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
+                                 WHERE c.token=? AND j.user_id=? AND j.terms_version=? AND {self._scope}""",
+                              (token, user_id, REAL_TERMS_VERSION)).fetchone()
+            if not row:
+                return False
+            now = self.clock().isoformat()
+            con.execute("UPDATE video_jobs SET transfer_revoked_at=COALESCE(transfer_revoked_at,?) WHERE id=?",
+                        (now, row["id"]))
+            if row["state"] == "queued":
+                con.execute("UPDATE video_jobs SET state='review',reason='transfer_revoked' WHERE id=?", (row["id"],))
+                self._alert(con, row["paid_invoice_id"], "transfer_revoked", now)
+            return True
 
     def accept(self, values):
         """Only signed ResultURL may enqueue. Late valid callbacks still count."""
@@ -281,8 +389,8 @@ class VideoOrders:
         except ValueError:
             return None
         with self.db.read() as con:
-            attempt = con.execute("""SELECT c.token,j.price_minor,j.merchant_hash FROM video_checkouts c
-                JOIN video_jobs j ON j.id=c.job_id WHERE c.invoice_id=?""", (invoice,)).fetchone()
+            attempt = con.execute(f"""SELECT c.token,j.price_minor,j.merchant_hash FROM video_checkouts c
+                JOIN video_jobs j ON j.id=c.job_id WHERE c.invoice_id=? AND {self._scope}""", (invoice,)).fetchone()
         if not attempt:
             return None
         notice = self.provider.parse_notification(values)
@@ -304,7 +412,9 @@ class VideoOrders:
                     source_missing = row["source_purged_at"] or not self._file(row["id"], ".jpg").is_file()
                 except (OSError, ValueError):
                     source_missing = True
-                code = "paid_source_unavailable" if source_missing else None
+                code = ("paid_source_unavailable" if source_missing else
+                        "transfer_blocked" if not self.transfer_allowed(row, connection=con) else
+                        "pilot_stopped" if self.production and not self.live_access() else None)
                 con.execute("""UPDATE video_jobs SET paid_at=?,paid_invoice_id=?,provider_payment_digest=?,state=?,reason=?
                                WHERE id=? AND paid_at IS NULL""",
                             (now, invoice, notice.event_digest, "review" if code else "queued", code, row["id"]))
@@ -314,29 +424,34 @@ class VideoOrders:
 
     def recover(self):
         with self.db.transaction() as con:
-            interrupted = con.execute("""SELECT paid_invoice_id,state FROM video_jobs
-                                         WHERE state IN ('running','sending')""").fetchall()
-            con.execute("UPDATE video_jobs SET state='review',reason='interrupted' WHERE state='running'")
-            con.execute("UPDATE video_jobs SET state='delivery_review',reason='interrupted' WHERE state='sending'")
+            interrupted = con.execute(f"""SELECT id,paid_invoice_id,state FROM video_jobs j
+                                          WHERE {self._scope} AND state IN ('running','sending')""").fetchall()
             for row in interrupted:
+                target = "review" if row["state"] == "running" else "delivery_review"
+                con.execute("UPDATE video_jobs SET state=?,reason='interrupted' WHERE id=?", (target, row["id"]))
                 self._alert(con, row["paid_invoice_id"], "interrupted_" + row["state"], self.clock().isoformat())
 
     def claim(self):
         day = self.clock().date().isoformat()
         limit = self.settings.video_daily_budget_cents * 10_000
-        if not (self.settings.video_enabled and self.settings.video_provider_enabled and limit):
+        if not (self.settings.video_provider_enabled and limit and self.provider_key()
+                and (self.live_access() if self.production else self.settings.video_enabled)):
             return None
         with self.db.transaction() as con:
             # Unknown or unmetered operations retain their reservation.
-            spent = con.execute("""SELECT COALESCE(SUM(MAX(reserved_micros,COALESCE(cost_micros,0))),0)
-                  FROM video_jobs WHERE start_day=?""", (day,)).fetchone()[0]
-            unresolved = con.execute("""SELECT 1 FROM video_jobs WHERE state='running'
-                                       OR (state='review' AND start_day IS NOT NULL) LIMIT 1""").fetchone()
+            spent = con.execute(f"""SELECT COALESCE(SUM(MAX(reserved_micros,COALESCE(cost_micros,0))),0)
+                  FROM video_jobs j WHERE {self._scope} AND start_day=?""", (day,)).fetchone()[0]
+            unresolved = con.execute(f"""SELECT 1 FROM video_jobs j WHERE {self._scope} AND (state='running'
+                                       OR (state='review' AND start_day IS NOT NULL)) LIMIT 1""").fetchone()
             if unresolved:
                 return None
-            job = con.execute("""SELECT * FROM video_jobs WHERE state='queued' AND paid_at IS NOT NULL
-                                 ORDER BY paid_at,id LIMIT 1""").fetchone()
+            job = con.execute(f"""SELECT j.* FROM video_jobs j WHERE {self._scope} AND state='queued'
+                                  AND paid_at IS NOT NULL AND start_day IS NULL ORDER BY paid_at,id LIMIT 1""").fetchone()
             if job:
+                if not self.transfer_allowed(job, connection=con):
+                    con.execute("UPDATE video_jobs SET state='review',reason='transfer_blocked' WHERE id=?", (job["id"],))
+                    self._alert(con, job["paid_invoice_id"], "transfer_blocked", self.clock().isoformat())
+                    return None
                 reserve = PROFILES[job["profile"]].reserve_micros
                 if spent + reserve > limit:
                     return None
@@ -358,6 +473,13 @@ class VideoOrders:
             if hashlib.sha256(image.read_bytes()).hexdigest() != job["input_sha256"]:
                 raise VideoProviderError("source_changed", unknown=False)
             prompt = generation_prompt(job["instruction"], profile, job["audio_mode"], job["voice_text"])
+            if job["terms_version"] == REAL_TERMS_VERSION:
+                # Check immediately before egress, not only when the order was paid.
+                current = self.row(invoice=job["paid_invoice_id"])
+                if (current is None or not self.transfer_allowed(current)
+                        or (self.production and (not self.live_access() or not self.settings.video_provider_enabled))):
+                    self._failure(key, "review", "transfer_blocked")
+                    return
             result = adapter.generate(image, prompt, profile)
             with self.db.transaction() as con:
                 con.execute("""UPDATE video_jobs SET usage_json=?,cost_micros=?,elapsed_ms=?
@@ -410,8 +532,10 @@ class VideoOrders:
     def alert_one(self, send):
         """One outbound attempt. Unknown MAX acknowledgement stays visible in admin."""
         with self.db.transaction() as con:
-            alert = con.execute("""SELECT invoice_id,code FROM video_alerts
-                                 WHERE attempted_at IS NULL ORDER BY created_at,invoice_id LIMIT 1""").fetchone()
+            alert = con.execute(f"""SELECT a.invoice_id,a.code FROM video_alerts a
+                                 JOIN video_checkouts c ON c.invoice_id=a.invoice_id
+                                 JOIN video_jobs j ON j.id=c.job_id WHERE {self._scope} AND a.attempted_at IS NULL
+                                 ORDER BY a.created_at,a.invoice_id LIMIT 1""").fetchone()
             if not alert:
                 return
             key = (alert["invoice_id"], alert["code"])
@@ -423,13 +547,19 @@ class VideoOrders:
                             (self.clock().isoformat(), *key))
 
     def deliver_one(self, send):
-        if not self.settings.video_enabled:
+        if not (pilot_owner(self.settings) if self.production else self.settings.video_enabled):
             return
         with self.db.transaction() as con:
-            row = con.execute("""SELECT j.*,u.platform_user_id FROM video_jobs j JOIN users u ON u.id=j.user_id
+            row = con.execute(f"""SELECT j.*,u.platform_user_id FROM video_jobs j JOIN users u ON u.id=j.user_id
+                                 AND {self._scope}
                                  WHERE j.state='generated' AND j.paid_at IS NOT NULL ORDER BY j.paid_at,j.id
                                  LIMIT 1""").fetchone()
             if row:
+                if self.production and row["platform_user_id"] != pilot_owner(self.settings):
+                    con.execute("UPDATE video_jobs SET state='delivery_review',reason='pilot_recipient_changed' WHERE id=?",
+                                (row["id"],))
+                    self._alert(con, row["paid_invoice_id"], "pilot_recipient_changed", self.clock().isoformat())
+                    return
                 con.execute("UPDATE video_jobs SET state='sending' WHERE id=? AND state='generated'", (row["id"],))
         if row is None:
             return
@@ -450,9 +580,9 @@ class VideoOrders:
             raise ValueError("Confirmed refund evidence is required")
         proof = hashlib.sha256(evidence.encode()).hexdigest()
         with self.db.transaction() as con:
-            row = con.execute("""SELECT j.id,j.paid_invoice_id,j.state,c.refunded_at,c.paid_at
+            row = con.execute(f"""SELECT j.id,j.paid_invoice_id,j.state,c.refunded_at,c.paid_at
                                 FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id
-                                WHERE c.invoice_id=?""", (invoice,)).fetchone()
+                                WHERE c.invoice_id=? AND {self._scope}""", (invoice,)).fetchone()
             if not row or not row["paid_at"] or row["refunded_at"]:
                 return False
             if invoice == row["paid_invoice_id"]:
@@ -471,7 +601,8 @@ class VideoOrders:
         proof = hashlib.sha256(evidence.encode()).hexdigest()
         with self.db.transaction() as con:
             row = con.execute(
-                """SELECT id,state,profile,audio_mode FROM video_jobs WHERE paid_invoice_id=? AND paid_at IS NOT NULL
+                f"""SELECT id,state,profile,audio_mode FROM video_jobs j WHERE {self._scope}
+                   AND paid_invoice_id=? AND paid_at IS NOT NULL
                    AND state IN ('review','delivery_review') AND delivery_message_id IS NULL""",
                 (invoice,),
             ).fetchone()
@@ -499,7 +630,8 @@ class VideoOrders:
         # Paid unresolved orders keep their input and any result until reconciliation.
         now = self.clock()
         with self.db.transaction() as con:
-            expired = con.execute("""SELECT id FROM video_jobs WHERE state='awaiting_payment' AND paid_at IS NULL
+            expired = con.execute(f"""SELECT id FROM video_jobs j WHERE {self._scope}
+                                     AND state='awaiting_payment' AND paid_at IS NULL
                                      AND source_purged_at IS NULL AND expires_at<=?""",
                                   ((now - UNPAID_MEDIA_GRACE).isoformat(),)).fetchall()
             for row in expired:
@@ -507,8 +639,8 @@ class VideoOrders:
                 # Keep only reconciliation metadata; late signed money movements must not vanish.
                 con.execute("""UPDATE video_jobs SET source_purged_at=?,instruction='',voice_text=''
                                WHERE id=?""", (now.isoformat(), row["id"]))
-            rows = con.execute("""SELECT id,created_at,delivered_at,state FROM video_jobs
-                                 WHERE state IN ('delivered','refunded')""").fetchall()
+            rows = con.execute(f"""SELECT id,created_at,delivered_at,state FROM video_jobs j
+                                 WHERE {self._scope} AND state IN ('delivered','refunded')""").fetchall()
             for row in rows:
                 source_limit = now - timedelta(days=self.settings.demo_retention_days)
                 if row["created_at"] < source_limit.isoformat():
@@ -522,5 +654,5 @@ class VideoOrders:
             for file in self.root.iterdir():
                 match = re.fullmatch(r"([a-f0-9]{32})\.(jpg|upload)", file.name)
                 if match and not file.is_symlink() and file.is_file() and file.stat().st_mtime < stale:
-                    if not con.execute("SELECT 1 FROM video_jobs WHERE id=?", (match[1],)).fetchone():
+                    if not con.execute(f"SELECT 1 FROM video_jobs j WHERE {self._scope} AND id=?", (match[1],)).fetchone():
                         file.unlink(missing_ok=True)

@@ -244,6 +244,34 @@ Never `git reset --hard` production state. Restore source from a known artifact/
 retain `.env` and mutable data, restart the single service and run the same health
 gates. Schema rollback requires a separate migration/restore plan.
 
+## Closed Ravuna Video pilot — prepared; not a release authorization
+
+1. Require approved legal and provider conditions from the private release
+   checklist, then a separate owner GO. Validate the existing VPS, merchant
+   and ResultURL unchanged. Use the exact merged SHA with green CI. Rehearse
+   the additive video schema on a private SQLite copy and verify a restorable
+   DB/media backup, unchanged photo ledgers and FFmpeg/ffprobe on the service PATH.
+2. Deploy with video switches off. Compare actual runtime flags, SQLite,
+   ordinary photo flows and ResultURL health. The bot deploy preserves the
+   private Admin Journal module; under the same GO stage its exact matching
+   `app/admin_journal.py` separately, preserve the prior module, restart only
+   `ravuna-admin-journal.service` and verify `/video` over the existing SSH
+   tunnel (404 before data exists is expected). Do not expose it in nginx.
+3. Configure the pinned policy and explicitly authorized MAX owner, video
+   credential and spend reserve as a separate guarded environment change.
+   Do not change the live MAX token, photo provider or Robokassa mode/settings.
+   Enable only the closed pilot. The owner performs one 199 ₽ purchase with the
+   agreed photo, no automatic retry: reconcile its receipt and signed ResultURL,
+   MP4 in the same dialog, private admin totals and unchanged photo balances.
+   Replay callbacks only on a test fixture.
+4. To stop new orders, turn off `RAVUNA_VIDEO_ENABLED`; to stop new Gemini
+   attempts, turn off `RAVUNA_VIDEO_PROVIDER_ENABLED` or the pilot flag. Keep
+   the video-capable receiver mounted for late ResultURL, keep the bound owner
+   for delivery of a result already made, and reconcile failures manually.
+   Never clear the one-order slot or roll back the database/ledger. An older
+   version without the video callback can only be used after reconciliation or
+   with a compatible receiver for outstanding video invoices.
+
 ## When deploy is unnecessary
 
 Do not deploy for archive-only documentation, local diagnostics or test-runner

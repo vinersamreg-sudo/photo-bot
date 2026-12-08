@@ -149,18 +149,23 @@ class AdminJournal:
         with self.database.read() as connection:
             if not self._video_schema(connection):
                 return None
-            orders = dict(connection.execute("SELECT state, COUNT(*) FROM video_jobs GROUP BY state"))
-            payments = dict(connection.execute("""SELECT
+            pilot = "live_pilot_slot" in {column[1] for column in connection.execute("PRAGMA table_info(video_jobs)")}
+            live = bool(pilot and connection.execute("SELECT 1 FROM video_jobs WHERE live_pilot_slot=1").fetchone())
+            scope = "j.live_pilot_slot=1" if live else "1"
+            orders = dict(connection.execute(f"SELECT state, COUNT(*) FROM video_jobs j WHERE {scope} GROUP BY state"))
+            payments = dict(connection.execute(f"""SELECT
                 COUNT(*) AS payments,
                 COALESCE(SUM(j.price_minor),0) AS gross,
                 COALESCE(SUM(CASE WHEN c.refunded_at IS NOT NULL THEN j.price_minor ELSE 0 END),0) AS refunds
-                FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id WHERE c.paid_at IS NOT NULL""").fetchone())
-            expense = dict(connection.execute("""SELECT COALESCE(SUM(cost_micros),0) AS metered,
+                FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id WHERE c.paid_at IS NOT NULL AND {scope}""").fetchone())
+            expense = dict(connection.execute(f"""SELECT COALESCE(SUM(cost_micros),0) AS metered,
                 COALESCE(SUM(CASE WHEN start_day IS NOT NULL AND cost_micros IS NULL THEN 1 ELSE 0 END),0)
-                    AS unmetered FROM video_jobs""").fetchone())
-            alerts = [dict(row) for row in connection.execute("""SELECT invoice_id,code,attempted_at,sent_at
-                      FROM video_alerts ORDER BY created_at DESC,invoice_id DESC LIMIT 50""")]
-        return {"orders": orders, **payments, **expense, "alerts": alerts}
+                    AS unmetered FROM video_jobs j WHERE {scope}""").fetchone())
+            alerts = [dict(row) for row in connection.execute(f"""SELECT a.invoice_id,a.code,a.attempted_at,a.sent_at
+                      FROM video_alerts a JOIN video_checkouts c ON a.invoice_id=c.invoice_id
+                      JOIN video_jobs j ON j.id=c.job_id WHERE {scope}
+                      ORDER BY a.created_at DESC,a.invoice_id DESC LIMIT 50""")]
+        return {"orders": orders, **payments, **expense, "alerts": alerts, "live": live}
 
     def get(self, attempt_id: str) -> Optional[dict[str, Any]]:
         if not ATTEMPT_ID_RE.fullmatch(attempt_id):
@@ -331,7 +336,7 @@ def render_index(attempts: list[dict[str, Any]], *, video=False) -> bytes:
         "Журнал обработок",
         "<main class='shell'><header class='top'><div><div class='eyebrow'>Ravuna · private admin</div>"
         "<h1>Журнал обработок</h1><div class='muted'>Последние запросы, новые сверху · время Самары</div>"
-        + ("<a href='/video'>Видеозаказы · песочница</a>" if video else "") + "</div>"
+        + ("<a href='/video'>Видеозаказы</a>" if video else "") + "</div>"
         f"<div class='count'>{len(attempts)} из 100</div></header><section class='grid'>{content}</section></main>",
     )
 
@@ -346,7 +351,7 @@ def render_video_summary(stats: dict[str, Any]) -> bytes:
                      for a in stats["alerts"])
     spend = f"{stats['metered'] // 1_000_000}.{stats['metered'] % 1_000_000:06d}"
     return _page("Видеозаказы", "<main class='shell'><a class='back' href='/'>← Журнал фото</a>"
-                 "<h1>Видеозаказы · песочница</h1>"
+                 f"<h1>Видеозаказы · {'закрытый пилот' if stats.get('live') else 'песочница'}</h1>"
                  f"<p>Тариф новых заказов: {price_label()} за видео.</p>"
                  f"<p>Заказов: {sum(stats['orders'].values())}; подтверждённых оплат: {stats['payments']}. "
                  f"Валовая выручка: {rub(stats['gross'])}; возвраты: {rub(stats['refunds'])}; "
