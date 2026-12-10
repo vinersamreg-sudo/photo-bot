@@ -283,13 +283,25 @@ with H.264 and AAC; no provider call or production order is needed. First
 deploy the updated backup writer and all recovery readers together or update
 readers first. Do not activate video while any required reader only knows v1.
 
-Only install `RAVUNA_VIDEO_GEMINI_API_KEY` from the approved project's protected
-secret store into the existing mode-0600 service environment under a separate
-GO. Never pass the key as a CLI value, leave it in a deployment artifact, use
-the photo key as fallback, or print environment dumps. Leave all three video
-flags off; separately stage the approved policy with a verified SHA-256 and one
-existing owner. Check only presence, file permissions and legal scope. The
-policy approval, runtime flags and the one-invoice slot remain mandatory.
+Gemini Video uses the existing private mTLS/WireGuard listener. The Gemini
+credential stays on Hetzner: `--video-gemini-env` names a protected readable
+file with the existing approved project's `GEMINI_API_KEY` (never the key
+value on the command line). Installing that option alone opens only
+`GET /v1/video/models/gemini-omni-1.2-flash` for the existing verified core
+certificate; `POST /v1/video/interactions` is refused before reading its body.
+Run the GET from VDSina and verify the exact model and unchanged photo path
+`/v1/edit` before an activation GO. No public nginx location is needed.
+
+Only with a separate activation GO may the gateway get `--video-state` pointing
+to a new private replay journal distinct from the OpenAI journal. Store no
+media in that journal; preserve it across restarts. On VDSina release
+`RAVUNA_VIDEO_GATEWAY_APPROVED` using the existing mTLS client settings only
+after the route is verified. The old direct video key is ignored in production;
+direct fallback, redirects and automatic paid retries are not supported. Until
+activation, leave all three video flags off and the spend reserve at zero.
+The approved policy with a verified SHA-256, one existing owner, runtime flags
+and the one-invoice slot remain mandatory. To stop paid gateway operations,
+remove `--video-state` without removing the replay journal or the photo route.
 
 ## When deploy is unnecessary
 

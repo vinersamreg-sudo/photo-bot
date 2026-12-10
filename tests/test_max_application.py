@@ -168,7 +168,9 @@ class MaxApplicationTests(TestCase):
             app_env="production", robokassa_mode="production", robokassa_production_approved=True,
             max_owner_user_ids=("u1", "u2"), video_production_owner_user_id="u1", video_production_pilot=True,
             video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60,
-            video_gemini_api_key="fixture-video", video_real_photo_policy_sha256=hashlib.sha256(policy).hexdigest(),
+            video_gateway_approved=True, ai_gateway_url="https://127.0.0.1",
+            ai_gateway_ca="fixture-ca", ai_gateway_cert="fixture-cert", ai_gateway_key="fixture-key",
+            video_real_photo_policy_sha256=hashlib.sha256(policy).hexdigest(),
         )
         self.app, payment = self.paid_application()
         export_check = patch("app.video_orders.export_available", return_value=True)

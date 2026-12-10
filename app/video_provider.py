@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 import base64
+import json
+import ssl
 import time
 from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import urlsplit
 
 import httpx
 
 from app.video_profiles import DEFAULT_PROFILE, PROFILES, VideoProfile
+from app.video_gateway import (MAX_RESPONSE, MODEL, OPERATION_ID, PROVIDER_TIMEOUT,
+                               UPSTREAM_GENERATE, VIDEO_GENERATE, bounded_body)
 
 
-MODEL = "gemini-omni-1.2-flash"
 MAX_VIDEO_BYTES = 24 * 1024 * 1024
 
 
@@ -35,7 +39,8 @@ class VideoResult:
 
 
 class VideoProvider(Protocol):
-    def generate(self, source: Path, prompt: str, profile: VideoProfile) -> VideoResult: ...
+    def generate(self, source: Path, prompt: str, profile: VideoProfile,
+                 *, operation_id: str = "") -> VideoResult: ...
 
 
 def metered_cost(usage: dict[str, int]) -> int | None:
@@ -58,7 +63,11 @@ class GeminiOmni:
         self._key = key
         self._client = client
 
-    def generate(self, source: Path, prompt: str, profile: VideoProfile = PROFILES[DEFAULT_PROFILE]) -> VideoResult:
+    def _target(self, operation_id):
+        return UPSTREAM_GENERATE, {"x-goog-api-key": self._key}, True, PROVIDER_TIMEOUT
+
+    def generate(self, source: Path, prompt: str, profile: VideoProfile = PROFILES[DEFAULT_PROFILE],
+                 *, operation_id: str = "") -> VideoResult:
         try:
             image = base64.b64encode(source.read_bytes()).decode("ascii")
         except OSError:
@@ -70,26 +79,22 @@ class GeminiOmni:
             "response_format": {"type": "video", "aspect_ratio": profile.request_ratio,
                                 "resolution": profile.request_resolution, "duration": f"{profile.seconds}s"},
         }
-        client = self._client or httpx.Client(
-            timeout=httpx.Timeout(300.0, connect=10.0), follow_redirects=False,
-            transport=httpx.HTTPTransport(retries=0),
-        )
+        client = self._client
         started = time.monotonic()
         try:
-            with client.stream("POST", "https://generativelanguage.googleapis.com/v1beta/interactions",
-                               headers={"x-goog-api-key": self._key}, json=payload,
+            url, headers, tls, timeout = self._target(operation_id)
+            if client is None:
+                client = httpx.Client(timeout=httpx.Timeout(timeout, connect=10.0),
+                                      follow_redirects=False, trust_env=False,
+                                      transport=httpx.HTTPTransport(verify=tls, retries=0, trust_env=False))
+            with client.stream("POST", url, headers=headers, json=payload,
                                follow_redirects=False) as response:
                 status = response.status_code
                 if status in {400, 401, 403, 404, 429}:
                     raise VideoProviderError(f"http_{status}", unknown=False)
                 if status != 200:
                     raise VideoProviderError(f"http_{status}", unknown=True)
-                body = bytearray()
-                for chunk in response.iter_bytes():
-                    if len(body) + len(chunk) > MAX_VIDEO_BYTES * 2:
-                        raise VideoProviderError("oversized_response", unknown=True)
-                    body.extend(chunk)
-            import json
+                body = bounded_body(response, MAX_RESPONSE, deadline=started + timeout)
             result = json.loads(body)
             if result.get("status") != "completed":
                 raise VideoProviderError("interaction_not_completed", unknown=True)
@@ -115,10 +120,46 @@ class GeminiOmni:
                 for item in breakdown))
             return VideoResult(mp4, usage, metered_cost(usage) if video_only else None,
                                round((time.monotonic() - started)*1000))
-        except httpx.TimeoutException:
+        except (httpx.TimeoutException, TimeoutError):
             raise VideoProviderError("provider_timeout", unknown=True) from None
-        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError):
+        except (httpx.HTTPError, OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             raise VideoProviderError("provider_response_unknown", unknown=True) from None
         finally:
-            if self._client is None:
+            if self._client is None and client is not None:
                 client.close()
+
+
+def video_gateway_configured(settings):
+    from app.ai_gateway import _private_address
+
+    if not (settings.video_gateway_approved and settings.ai_gateway_ca
+            and settings.ai_gateway_cert and settings.ai_gateway_key):
+        return False
+    try:
+        url = urlsplit(settings.ai_gateway_url)
+        return (url.scheme == "https" and _private_address(url.hostname or "")
+                and url.username is None and url.password is None
+                and url.path in {"", "/"} and not url.query and not url.fragment
+                and (url.port is None or url.port > 0))
+    except ValueError:
+        return False
+
+
+class RemoteGeminiOmni(GeminiOmni):
+    """Production transport: the caller holds no Google credential."""
+
+    def __init__(self, settings):
+        if not video_gateway_configured(settings):
+            raise ValueError("Private Gemini Video gateway is not approved/configured")
+        self._settings = settings
+        self._client = None
+
+    def _target(self, operation_id):
+        if not OPERATION_ID.fullmatch(operation_id):
+            raise VideoProviderError("invalid_video_operation", unknown=False)
+        settings = self._settings
+        tls = ssl.create_default_context(cafile=settings.ai_gateway_ca)
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        tls.load_cert_chain(settings.ai_gateway_cert, settings.ai_gateway_key)
+        return (settings.ai_gateway_url.rstrip("/") + VIDEO_GENERATE,
+                {"X-Ravuna-Operation": operation_id}, tls, PROVIDER_TIMEOUT + 75.0)
