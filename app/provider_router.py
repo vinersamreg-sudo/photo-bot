@@ -35,14 +35,18 @@ def select_image_provider(
 
     selected = (provider_name or settings.image_provider).strip().lower()
     if settings.ai_gateway_url:
+        closed_mock = (
+            settings.app_env in {"staging", "test"}
+            and not settings.max_public_access_enabled and not settings.payments_enabled
+            and settings.robokassa_mode == "sandbox" and not settings.payment_webhook_enabled
+        )
+        approved = settings.app_env == "production" and settings.ai_gateway_production_approved
         if (
             selected != "openai" or not settings.openai_image_model
-            or settings.app_env not in {"staging", "test"}
-            or settings.max_public_access_enabled or settings.payments_enabled
             or settings.openai_responses_image_enabled or settings.openai_api_key
-            or settings.robokassa_mode != "sandbox" or settings.payment_webhook_enabled
+            or not (closed_mock or approved)
         ):
-            raise OpenAIConfigurationError("AI gateway is restricted to a closed mock stand")
+            raise OpenAIConfigurationError("AI gateway is restricted to a closed mock stand or approved production")
         from app.ai_gateway import RemoteImageProvider
 
         return ProviderSelection(RemoteImageProvider(settings), None)

@@ -124,6 +124,7 @@ class Settings:
     ai_gateway_ca: str = ""
     ai_gateway_cert: str = ""
     ai_gateway_key: str = field(default="", repr=False)
+    ai_gateway_production_approved: bool = False
     max_poll_timeout_seconds: int = 20
     max_poll_retry_seconds: int = 5
     max_poll_idle_seconds: int = 1
@@ -666,6 +667,7 @@ def load_settings(
         ai_gateway_ca=values.get("AI_GATEWAY_CA", "").strip(),
         ai_gateway_cert=values.get("AI_GATEWAY_CERT", "").strip(),
         ai_gateway_key=values.get("AI_GATEWAY_KEY", "").strip(),
+        ai_gateway_production_approved=_boolean(values, "AI_GATEWAY_PRODUCTION_APPROVED", False),
         max_poll_timeout_seconds=_positive_int(values, "MAX_POLL_TIMEOUT_SECONDS", 20),
         max_poll_retry_seconds=_positive_int(values, "MAX_POLL_RETRY_SECONDS", 5),
         max_poll_idle_seconds=_positive_int(values, "MAX_POLL_IDLE_SECONDS", 1),

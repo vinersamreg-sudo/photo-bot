@@ -84,7 +84,8 @@ def _restore(manager, filename, passphrase, dest, expected_hash):
         raise BackupError("Restore or expected schema verification failed")
     encoded = json.dumps(report["commerce_fingerprints"], sort_keys=True).encode()
     return {**_proof(dest, expected_hash), "commerce_sha256": hashlib.sha256(encoded).hexdigest(),
-            "backup_timestamp": report["backup_timestamp"], "gallery_files": report["gallery_files"]}
+            "backup_timestamp": report["backup_timestamp"], "gallery_files": report["gallery_files"],
+            "video_mp4_verified": report.get("video_mp4_verified", 0)}
 
 
 def _state(root, scratch, *, existing=True):
@@ -956,6 +957,7 @@ def main(argv=None):
                                                   "sqlite": "PASS", "foreign_keys": "PASS", "media": "PASS",
                                                   "backup_timestamp": proof["backup_timestamp"],
                                                   "gallery_files": proof["gallery_files"],
+                                                  "video_mp4_verified": proof.get("video_mp4_verified", 0),
                                                   "payments": proof["payments"]}), flush=True)
 
                             reduced = not publish_first and _reduced_redundancy_allowed()

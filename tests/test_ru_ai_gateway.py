@@ -18,7 +18,7 @@ from urllib.request import Request, urlopen
 from PIL import Image
 
 from app.ai_gateway import Gateway, RemoteImageProvider, mock_openai, serve
-from app.config import Settings
+from app.config import Settings, load_settings
 from app.domain import PolicyRejectedError
 from app.image_provider import OpenAIImageProvider
 from app.openai_client import OpenAIConfigurationError
@@ -74,6 +74,28 @@ class RuAiGatewayTests(TestCase):
             select_image_provider(settings)
         with self.assertRaises(OpenAIConfigurationError):
             select_image_provider(replace(settings, max_public_access_enabled=False, payments_enabled=True))
+
+    def test_vdsina_production_photo_route_with_video_off(self):
+        # Observed production flag shape; every credential, URL and path here is a fixture.
+        env = {"BASE_DIR": str(self.root), "APP_ENV": "production", "IMAGE_PROVIDER": "openai",
+               "OPENAI_IMAGE_MODEL": "gpt-image-2", "MAX_PUBLIC_ACCESS_ENABLED": "true",
+               "MAX_TRANSPORT_MODE": "polling", "MAX_POLL_OBSERVE_ONLY": "false",
+               "PAYMENTS_ENABLED": "true", "PAYMENT_PROVIDER": "robokassa",
+               "PAYMENT_WEBHOOK_ENABLED": "true", "PAYMENT_WEBHOOK_LISTENER_ENABLED": "true",
+               "ROBOKASSA_MODE": "production", "ROBOKASSA_PRODUCTION_APPROVED": "true",
+               "ROBOKASSA_MERCHANT_LOGIN": "fixture", "ROBOKASSA_PASSWORD1": "fixture-1",
+               "ROBOKASSA_PASSWORD2": "fixture-2", "PAYMENT_RESULT_URL": "https://example.test/result",
+               "AI_GATEWAY_URL": "https://127.0.0.1", "AI_GATEWAY_PRODUCTION_APPROVED": "true"}
+        settings = load_settings(environ=env)
+        self.assertFalse(settings.video_enabled or settings.video_provider_enabled or settings.video_production_pilot)
+        with patch("app.ai_gateway.RemoteImageProvider") as gateway:
+            self.assertIs(select_image_provider(settings).provider, gateway.return_value)
+            gateway.assert_called_once_with(settings)
+        for unsafe in (replace(settings, ai_gateway_production_approved=False),
+                       replace(settings, openai_api_key="fixture-not-allowed"),
+                       replace(settings, openai_responses_image_enabled=True)):
+            with self.assertRaises(OpenAIConfigurationError):
+                select_image_provider(unsafe)
 
     @skipUnless(shutil.which("openssl"), "OpenSSL CLI required")
     def test_mtls_real_transport_with_mock_upstream(self):

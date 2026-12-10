@@ -17,6 +17,7 @@ def main() -> int:
         for secret in (
             settings.openai_api_key,
             settings.gemini_api_key,
+            settings.video_gemini_api_key,
             settings.max_bot_token,
         )
     ):

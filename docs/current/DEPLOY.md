@@ -251,6 +251,9 @@ gates. Schema rollback requires a separate migration/restore plan.
    and ResultURL unchanged. Use the exact merged SHA with green CI. Rehearse
    the additive video schema on a private SQLite copy and verify a restorable
    DB/media backup, unchanged photo ledgers and FFmpeg/ffprobe on the service PATH.
+   Preserve the VDSina `AI_GATEWAY_PRODUCTION_APPROVED` route to the existing
+   private mTLS OpenAI gateway with video off. Do not copy a generic environment
+   or assume the historic GitHub deploy alias is the active data host.
 2. Deploy with video switches off. Compare actual runtime flags, SQLite,
    ordinary photo flows and ResultURL health. The bot deploy preserves the
    private Admin Journal module; under the same GO stage its exact matching
@@ -271,6 +274,22 @@ gates. Schema rollback requires a separate migration/restore plan.
    Never clear the one-order slot or roll back the database/ledger. An older
    version without the video callback can only be used after reconciliation or
    with a compatible receiver for outstanding video invoices.
+
+For host provisioning, preview with `apt-get -s --no-install-recommends install ffmpeg`.
+After the provisioning GO, install the distribution package `ffmpeg` (also
+provides `ffprobe`) without unrelated upgrades and validate both commands as
+`photoapp`, with the unit's PATH. Verify a local synthetic MP4 encodes/decodes
+with H.264 and AAC; no provider call or production order is needed. First
+deploy the updated backup writer and all recovery readers together or update
+readers first. Do not activate video while any required reader only knows v1.
+
+Only install `RAVUNA_VIDEO_GEMINI_API_KEY` from the approved project's protected
+secret store into the existing mode-0600 service environment under a separate
+GO. Never pass the key as a CLI value, leave it in a deployment artifact, use
+the photo key as fallback, or print environment dumps. Leave all three video
+flags off; separately stage the approved policy with a verified SHA-256 and one
+existing owner. Check only presence, file permissions and legal scope. The
+policy approval, runtime flags and the one-invoice slot remain mandatory.
 
 ## When deploy is unnecessary
 

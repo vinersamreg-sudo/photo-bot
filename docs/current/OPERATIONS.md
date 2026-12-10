@@ -382,6 +382,17 @@ copies and stores only encrypted artifacts and verifies their SHA-256 values; it
 never decrypts production data or runs cleanup. Cleanup is a separate,
 explicitly authorized maintenance operation.
 
+The RU recovery writer additionally includes `private_storage/video-live-pilot`
+as bundle v2 when the live video directory exists. Only order-bound JPG, MP4
+and stable raw MP4 files are included: no uploads, export scratch, sandbox,
+unbound files, credentials or policy file. Files and SQLite are verified on
+both the full and bounded restore paths; the proof reports `video_mp4_verified`.
+The current reader still restores v1 points. A v2 restore stages the video
+directory separately for mapping to `data/video-live-pilot`; never copy it over
+production as part of a restore test. If a rollback may need a recent v2 point,
+keep a compatible recovery reader available. Existing quota, rotation and
+restore checks remain mandatory; no backfill of old archives is required.
+
 Every recovery bundle requires a manifest with its version, timestamp, deployed
 source revision, included components and encrypted status. Code, site and
 non-secret host configuration are restored from the recorded Git revision;
