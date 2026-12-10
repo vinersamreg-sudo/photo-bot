@@ -3,12 +3,14 @@ import tempfile
 import hashlib
 import base64
 import io
+import json
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 
 import httpx
@@ -52,8 +54,12 @@ from app.max_ui_shell import parse_versioned_action
 from app.storage import PrivateStorage
 from app.watermark import WatermarkService
 from app.payments import PaymentError, build_payment_service
+from app.payment_webhook import PaymentWebhookServer
 from app.provider_context import ProviderContextService
 from app.provider_router import select_image_provider
+from app.video_export import available as video_export_available, validate_final
+from app.video_profiles import PROFILES
+from app.video_provider import VideoResult
 
 
 class Clock:
@@ -149,6 +155,193 @@ class FakeMaxTransport:
 
 
 class MaxApplicationTests(TestCase):
+    def test_video_real_photo_requires_separate_consents_before_upload_and_checkout(self):
+        self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        policy = json.dumps({"revision": "fixture", "recipient": "Fixture provider", "countries": "Fixture region",
+                             "processing_notice": "Fixture processing", "transfer_notice": "Fixture transfer",
+                             "offer_revision": "fixture-offer-v1", "offer_notice": "Fixture offer",
+                             "withdrawal_contact": "Fixture contact", "subjects": ["self_adult"],
+                             "live_pilot_approved": True, "approval_reference": "fixture"}).encode()
+        (self.settings.data_dir / "video-transfer-policy.json").write_bytes(policy)
+        self.settings = replace(
+            self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+            app_env="production", robokassa_mode="production", robokassa_production_approved=True,
+            max_owner_user_ids=("u1", "u2"), video_production_owner_user_id="u1", video_production_pilot=True,
+            video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60,
+            video_gemini_api_key="fixture-video", video_real_photo_policy_sha256=hashlib.sha256(policy).hexdigest(),
+        )
+        self.app, payment = self.paid_application()
+        export_check = patch("app.video_orders.export_available", return_value=True)
+        export_check.start()
+        self.addCleanup(export_check.stop)
+        self.app.handle(self.event("bot_started"))
+        self.callback("video:menu")
+        self.callback("video:kind:archive")
+        self.assertFalse(self.app.video_flow.allowed("u2"))
+        self.callback("video:agree")  # The old sandbox shortcut is ignored.
+        self.assertEqual(self.app.ui.current("u1").screen, "video_agree")
+        self.callback("video:real")
+        self.callback("video:subject:self_adult")
+        self.callback("video:rights")
+        self.callback("video:transfer")  # Does not skip the processing consent.
+        self.assertEqual(self.app.ui.current("u1").screen, "video_processing")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.assertEqual(self.transport.downloaded_urls, [])
+        self.callback("video:processing")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_transfer")
+        self.callback("video:transfer")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_offer")
+        self.callback("video:offer")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.callback("video:preset")
+        self.callback("video:audio:silent")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_order")
+        with self.database.read() as conn:
+            order = conn.execute("SELECT * FROM video_jobs").fetchone()
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
+        self.assertEqual((order["terms_version"], order["price_minor"]), ("video-real-v1", 19900))
+        self.assertTrue(payment.video.transfer_allowed(order))
+        self.callback("video:revoke:" + order["token"])
+        self.assertFalse(payment.video.transfer_allowed(payment.video.row(token=order["token"])))
+
+    def test_sandbox_video_menu_to_single_checkout_without_taking_photo_credits(self):
+        self.settings = replace(
+            self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+            video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=80,
+            gemini_api_key="fixture-video",
+        )
+        self.app, payment = self.paid_application()
+        export_check = patch("app.video_orders.export_available", return_value=True)
+        export_check.start()
+        self.addCleanup(export_check.stop)
+        demos = self.settings.data_dir / "video-demo"
+        demos.mkdir()
+        for name in ("wildberries", "ozon-square"):
+            (demos / f"{name}-demo.mp4").touch()
+        fake_demo_send = patch.object(self.transport, "send_video_file_once", create=True)
+        sent = fake_demo_send.start()
+        self.addCleanup(fake_demo_send.stop)
+
+        def shown():
+            last_action = self.transport.timeline[-1][0]
+            screens = self.transport.edits if last_action == "edit_message" else self.transport.messages
+            return screens[-1][1:3]
+
+        self.app.handle(self.event("bot_started"))
+        self.assertIn("🎬 Создать видео", [b.text for b in self.transport.messages[-1][2]])
+        self.callback("video:menu")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_menu")
+        self.assertIn("199 ₽", shown()[0])
+        self.callback("video:kind:wb")
+        sent.assert_called_once_with("u1", demos / "wildberries-demo.mp4", "Синтетический пример. Одно видео — 199 ₽.")
+        sent.reset_mock()
+        self.callback("video:menu")
+        self.callback("video:kind:ozon")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_profile")
+        self.callback("video:profile:ozon-square-v1")
+        self.assertIn("199 ₽", shown()[0])
+        sent.assert_called_once_with("u1", demos / "ozon-square-demo.mp4", "Синтетический пример. Одно видео — 199 ₽.")
+        self.callback("video:agree")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
+        self.callback("video:preset")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_audio")
+        self.callback("video:audio:voice")
+        self.app.handle(self.event("message_created", text="Buy this 1"))
+        self.assertEqual(self.app.ui.current("u1").screen, "video_voice")
+        self.app.handle(self.event("message_created", text="Попробуйте наш новый кофе"))
+        checkout = self.app.ui.current("u1")
+        self.assertEqual(checkout.screen, "video_order")
+        with self.database.read() as conn:
+            order = conn.execute("SELECT * FROM video_jobs").fetchone()
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
+        self.assertEqual(order["price_minor"], 19900)
+        self.assertEqual(order["terms_version"], "video-test-v2")
+        self.assertIn("Оплатить 199 ₽", [button.text for button in shown()[1]])
+        self.assertEqual((order["profile"], order["audio_mode"]), ("ozon-square-v1", "voice"))
+        self.assertIsNone(order["paid_at"])
+        self.assertEqual(self.demo.commerce.balance(order["user_id"]).available, 2)
+        self.assertIsNotNone(payment.video)
+        self.app.handle(self.event("bot_started"))
+        self.assertEqual(self.app.ui.current("u1"), checkout)
+
+    @skipUnless(video_export_available(), "FFmpeg needed for the loopback video lifecycle")
+    def test_video_loopback_sandbox_from_max_to_delivered_mp4(self):
+        self.settings = replace(
+            self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+            video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60,
+            gemini_api_key="not-used",
+        )
+        self.app, payment = self.paid_application()
+        self.app.handle(self.event("bot_started"))
+        user = self.store.get("u1").user_id
+        before = self.demo.commerce.balance(user)
+        group = replace(self.event("message_callback", action="video:menu"), recipient_chat_type="chat")
+        self.app.handle(group)
+        self.assertNotEqual(self.app.ui.current("u1").screen, "video_menu")
+        self.callback("video:menu")
+        self.callback("video:kind:wb")
+        self.callback("video:agree")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.callback("video:preset")
+        self.callback("video:audio:silent")
+        with self.database.read() as conn:
+            order = conn.execute("SELECT * FROM video_jobs").fetchone()
+        initial = order
+        self.clock.advance(31 * 60)
+        self.callback("video:status:" + order["token"])
+        self.callback("video:renew:" + order["token"])
+        with self.database.read() as conn:
+            order = conn.execute("SELECT * FROM video_jobs").fetchone()
+        self.assertNotEqual(initial["invoice_id"], order["invoice_id"])
+
+        route = "/payments/robokassa/result"
+        listener = PaymentWebhookServer(payment, "127.0.0.1", 0, route, on_paid=Mock())
+        listener.start()
+        self.addCleanup(listener.stop)
+        local = f"http://127.0.0.1:{listener.bound_port}"
+        with httpx.Client(base_url=local, trust_env=False) as client:
+            self.assertEqual(client.get("/p/" + initial["token"]).status_code, 410)
+            form = client.get("/p/" + order["token"])
+            self.assertIn('name="OutSum" value="199.00"', form.text)
+            self.assertIn('name="IsTest" value="1"', form.text)
+            self.assertEqual(client.get("/payment/success/" + order["token"]).status_code, 200)
+            self.assertIsNone(payment.video.claim())
+            invoice, token = order["invoice_id"], order["token"]
+            signature = hashlib.sha256(f"199.00:{invoice}:two:Shp_order={token}".encode()).hexdigest()
+            message = {"InvId": str(invoice), "OutSum": "199.00", "Shp_order": token,
+                       "SignatureValue": signature}
+            for _ in range(2):
+                reply = client.post(route, data=message)
+                self.assertEqual(reply.text, f"OK{invoice}")
+            self.assertEqual(payment.video.row(invoice=invoice)["state"], "queued")
+
+        restarted = build_payment_service(self.app.settings, self.database, clock=self.clock)
+        self.addCleanup(restarted.provider.close)
+        restarted.video.recover()
+        raw = self.settings.data_dir / "video-synthetic-fixture.mp4"
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=180x320:r=25",
+                        "-t", "6", "-c:v", "libx264", "-threads", "2", str(raw)],
+                       capture_output=True, check=True, timeout=30)
+        provider = Mock()
+        provider.generate.return_value = VideoResult(raw.read_bytes(), {}, 417024, 10)
+        restarted.video.generate_one(provider)
+        transport = Mock(return_value="local-max-file-message")
+        restarted.video.deliver_one(transport)
+        restarted.video.recover()
+        restarted.video.generate_one(provider)
+        restarted.video.deliver_one(transport)
+        provider.generate.assert_called_once()
+        transport.assert_called_once()
+        actor, delivered = transport.call_args.args
+        self.assertEqual(actor, "u1")
+        validate_final(delivered, PROFILES["wb-v1"], "silent")
+        self.assertEqual(restarted.video.row(invoice=invoice)["state"], "delivered")
+        self.assertEqual(self.demo.commerce.balance(user), before)
+        listener.on_paid.assert_not_called()
+        with self.database.read() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
+
     def test_medium_package_selection_account_repeat_and_replay(self):
         paid_app,payments=self.paid_application()
         paid_app.handle(self.event('bot_started'))

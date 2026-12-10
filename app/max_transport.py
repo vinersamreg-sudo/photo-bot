@@ -96,6 +96,7 @@ class MaxIncomingEvent:
     callback_id: Optional[str] = None
     callback_payload: Optional[str] = None
     start_payload: Optional[str] = None
+    recipient_chat_type: Optional[str] = None
 
 
 def _string_id(value: Any) -> Optional[str]:
@@ -154,6 +155,7 @@ def parse_update(update: dict[str, Any]) -> Optional[MaxIncomingEvent]:
             image_url=image_urls[0] if image_urls else None,
             image_urls=tuple(image_urls),
             image_attachment_count=image_attachment_count,
+            recipient_chat_type=_string_id(recipient.get("chat_type")),
         )
 
     if event_type == "message_callback":
@@ -173,6 +175,7 @@ def parse_update(update: dict[str, Any]) -> Optional[MaxIncomingEvent]:
             text=body.get("text"),
             callback_id=callback_id,
             callback_payload=callback.get("payload"),
+            recipient_chat_type=_string_id(recipient.get("chat_type")),
         )
     return None
 
@@ -696,6 +699,21 @@ class MaxApiClient:
                     request_id=exc.request_id,
                 ) from exc
             return None
+
+    def send_video_file_once(self, platform_user_id: str, file_path: Path, caption: str) -> str:
+        # A generic MP4 attachment keeps the downloadable original; do not
+        # replay a send if MAX may already have delivered it.
+        token = self.upload_file(file_path, "ravuna-video.mp4")
+        self._sleep(0.5)
+        try:
+            return self.send_message(platform_user_id, caption, (), file_token=token)
+        except MaxTransportError as exc:
+            # Only a definitive attachment rejection may be re-sent. A
+            # timeout or HTTP 5xx stays in operator review.
+            if exc.error_code != "attachment.not.ready" or exc.http_status != 400:
+                raise
+            self._sleep(1.0)
+            return self.send_message(platform_user_id, caption, (), file_token=token)
 
     def send_file(
         self,

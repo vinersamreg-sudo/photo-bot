@@ -8,7 +8,7 @@ import tarfile
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
-from unittest import TestCase
+from unittest import TestCase, skipUnless
 from unittest.mock import patch
 
 from app.backup import (
@@ -28,6 +28,46 @@ def plain_stream(path, *, passphrase, decrypt=False):
 
 
 class BackupStreamingTests(TestCase):
+    @skipUnless(all(shutil.which(exe) for exe in ("ffmpeg", "ffprobe", "openssl")), "Video and encryption CLI required")
+    def test_encrypted_live_pilot_mp4_restores_and_decodes_in_both_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manager, _ = self.setup_manager(root)
+            key = "a" * 32
+            with Database(manager.database_path).transaction() as db:
+                db.execute("CREATE TABLE video_jobs(id TEXT, state TEXT, live_pilot_slot INTEGER)")
+                db.execute("INSERT INTO video_jobs VALUES (?, 'generated', 1)", (key,))
+            manager.video_dir.mkdir()
+            result = manager.video_dir / (key + ".mp4")
+            subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=c=blue:s=64x64:r=10",
+                            "-t", "0.4", "-c:v", "libx264", "-threads", "1", str(result)], check=True, timeout=30)
+            (manager.video_dir / (key + ".upload")).write_bytes(b"not a saved order input")
+            (manager.video_dir / ("b" * 32 + ".mp4")).write_bytes(b"unbound")
+            made = manager.create_recovery_bundle(SECRET)
+            self.assertEqual(made["bundle_version"], 2)
+            self.assertIn("private_storage/video-live-pilot", made["included_components"])
+            restored = root / "restored"
+            report = manager.restore_recovery_bundle(Path(made["recovery_bundle_name"]), SECRET, restore_root=restored)
+            self.assertEqual((report["overall"], report["video_mp4_verified"]), ("PASS", 1))
+            target = restored / "private_storage" / "video-live-pilot" / result.name
+            self.assertEqual(target.read_bytes(), result.read_bytes())
+            self.assertEqual(list(target.parent.iterdir()), [target])
+            subprocess.run(["ffmpeg", "-v", "error", "-xerror", "-i", str(target), "-f", "null", "-"],
+                           check=True, timeout=30)
+            report = manager.restore_recovery_bundle(Path(made["recovery_bundle_name"]), SECRET,
+                                                     _bounded_member_limit=64 * 1024**2)
+            self.assertEqual((report["overall"], report["video_mp4_verified"]), ("PASS", 1))
+
+    def test_missing_undelivered_pilot_mp4_stops_backup(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager, _ = self.setup_manager(Path(directory))
+            with Database(manager.database_path).transaction() as db:
+                db.execute("CREATE TABLE video_jobs(id TEXT, state TEXT, live_pilot_slot INTEGER)")
+                db.execute("INSERT INTO video_jobs VALUES (?, 'generated', 1)", ("a" * 32,))
+            with patch.object(BackupManager, "_openssl_stream", side_effect=plain_stream):
+                with self.assertRaisesRegex(BackupError, "undelivered video result"):
+                    manager.create_recovery_bundle(SECRET)
+
     def test_atomic_json_failure_preserves_previous_receipt_without_partial_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "status.json"

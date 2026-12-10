@@ -21,8 +21,9 @@ import subprocess
 import tarfile
 import tempfile
 import zlib
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
+from itertools import chain
 from pathlib import Path
 from typing import Any, BinaryIO, Callable, Iterator
 
@@ -32,6 +33,7 @@ from app.recovery_retention import (
 
 
 RECOVERY_BUNDLE_VERSION = 1
+RECOVERY_VIDEO_BUNDLE_VERSION = 2
 RESTORE_FREE_SPACE_MARGIN = 64 * 1024 * 1024
 DAILY_FREE_SPACE_MARGIN = 2 * 1024**3
 DAILY_BACKUP_BUDGET = 16 * 1024**3
@@ -39,6 +41,8 @@ RECOVERY_COMPONENTS = (
     "database/photo_bot.sqlite3",
     "private_storage/users",
 )
+VIDEO_COMPONENT = "private_storage/video-live-pilot"
+VIDEO_MEDIA = re.compile(r"([a-f0-9]{32})\.(jpg|mp4|raw\.mp4)\Z")
 COMMERCE_TABLES = (
     "payment_orders", "user_credit_accounts", "generation_credit_lots",
     "generation_credit_reservations", "credit_ledger", "unlock_entitlements",
@@ -122,6 +126,7 @@ class BackupManager:
         self.retention_days = retention_days
         self.base_dir = database_path.parent.parent.resolve()
         self.users_dir = database_path.parent / "users"
+        self.video_dir = database_path.parent / "video-live-pilot"
         backup_dir.mkdir(parents=True, exist_ok=True)
         try:
             backup_dir.chmod(0o700)
@@ -366,7 +371,8 @@ class BackupManager:
     def _validate_recovery_manifest(value: object) -> dict[str, Any]:
         if not isinstance(value, dict):
             raise BackupError("Recovery manifest is invalid")
-        if value.get("bundle_version") != RECOVERY_BUNDLE_VERSION:
+        version = value.get("bundle_version")
+        if type(version) is not int or version not in (RECOVERY_BUNDLE_VERSION, RECOVERY_VIDEO_BUNDLE_VERSION):
             raise BackupError("Recovery manifest version is unsupported")
         if value.get("encrypted") is not True:
             raise BackupError("Recovery manifest encryption status is invalid")
@@ -385,13 +391,38 @@ class BackupManager:
         ):
             raise BackupError("Recovery manifest source revision is invalid")
         included = value.get("included_components")
+        components = RECOVERY_COMPONENTS + ((VIDEO_COMPONENT,) if version == RECOVERY_VIDEO_BUNDLE_VERSION else ())
         if (
             not isinstance(included, list)
             or not all(isinstance(component, str) for component in included)
-            or set(included) != set(RECOVERY_COMPONENTS)
+            or set(included) != set(components)
+            or len(included) != len(components)
         ):
             raise BackupError("Recovery manifest components are invalid")
         return value
+
+    @staticmethod
+    def _video_jobs(snapshot: Path) -> dict[str, str]:
+        with closing(sqlite3.connect(f"{snapshot.resolve().as_uri()}?mode=ro", uri=True)) as db:
+            if not any(row[1] == "live_pilot_slot" for row in db.execute("PRAGMA table_info(video_jobs)")):
+                return {}
+            return dict(db.execute("SELECT id,state FROM video_jobs WHERE live_pilot_slot=1"))
+
+    @classmethod
+    def _check_video_files(cls, snapshot: Path, names: set[str], included: bool) -> int:
+        jobs = cls._video_jobs(snapshot)
+        for name in names:
+            match = VIDEO_MEDIA.fullmatch(name)
+            if not match or match[1] not in jobs:
+                raise BackupError("Recovery video member does not belong to a live pilot job")
+        for key, state in jobs.items():
+            if state in {"queued", "running"} and key + ".jpg" not in names:
+                raise BackupError("Recovery is missing the paid video source")
+            if state in {"generated", "sending"} and key + ".mp4" not in names:
+                raise BackupError("Recovery is missing the undelivered video result")
+        if names and not included:
+            raise BackupError("Recovery video component is not declared")
+        return sum(name.endswith(".mp4") for name in names)
 
     def create(self, passphrase: str) -> dict[str, Any]:
         self._require_passphrase(passphrase)
@@ -462,13 +493,19 @@ class BackupManager:
         # Manual workflows still reserve for an assembled full restore.
         logical_bytes = self.database_path.stat().st_size
         try:
-            if self.users_dir.is_symlink():
+            if self.users_dir.is_symlink() or self.video_dir.is_symlink():
                 raise BackupError("Private storage contains an unsupported symlink")
             for path in self.users_dir.rglob("*"):
                 entry = path.lstat()
                 if stat.S_ISLNK(entry.st_mode):
                     raise BackupError("Private storage contains an unsupported symlink")
                 logical_bytes += 4096 + (entry.st_size if stat.S_ISREG(entry.st_mode) else 0)
+            for path in self.video_dir.iterdir() if self.video_dir.is_dir() else ():
+                if VIDEO_MEDIA.fullmatch(path.name):
+                    entry = path.lstat()
+                    if not stat.S_ISREG(entry.st_mode):
+                        raise BackupError("Recovery video media contains an unsupported file type")
+                    logical_bytes += 4096 + entry.st_size
             required = (2 * (logical_bytes + logical_bytes // 100) + RESTORE_FREE_SPACE_MARGIN
                         if daily_ciphertext_limit is None else
                         daily_ciphertext_limit + DAILY_FREE_SPACE_MARGIN)
@@ -491,7 +528,7 @@ class BackupManager:
                     pass
                 partial.chmod(0o600)
                 with self._openssl_stream(partial, passphrase=passphrase) as stream:
-                    self._write_recovery_archive(
+                    manifest = self._write_recovery_archive(
                         stream, snapshot, sqlite_status, created_at, source_revision,
                     )
                 if daily_ciphertext_limit is not None and partial.stat().st_size > daily_ciphertext_limit:
@@ -507,9 +544,9 @@ class BackupManager:
             "encrypted": True,
             "size_bytes": encrypted.stat().st_size,
             "sha256": self._sha256(encrypted),
-            "bundle_version": RECOVERY_BUNDLE_VERSION,
+            "bundle_version": manifest["bundle_version"],
             "source_revision": source_revision,
-            "included_components": list(RECOVERY_COMPONENTS),
+            "included_components": manifest["included_components"],
             "secrets_included": False,
         }
         _write_json(self.backup_dir / "latest_recovery.json", metadata)
@@ -526,28 +563,43 @@ class BackupManager:
     def _write_recovery_archive(
         self, stream: BinaryIO, snapshot: Path, sqlite_status: dict[str, Any],
         created_at: datetime, source_revision: str,
-    ) -> None:
+    ) -> dict[str, Any]:
         file_hashes = {"database/photo_bot.sqlite3": self._sha256(snapshot)}
         storage_bytes = storage_files = 0
-        if self.users_dir.is_symlink():
+        if self.users_dir.is_symlink() or self.video_dir.is_symlink():
             raise BackupError("Private storage contains an unsupported symlink")
         users_root = self.users_dir.resolve()
+        video_jobs = self._video_jobs(snapshot)
+        include_video = self.video_dir.is_dir()
+        video_root = self.video_dir.resolve()
+        video_paths = []
+        if include_video:
+            for path in sorted(self.video_dir.iterdir()):
+                match = VIDEO_MEDIA.fullmatch(path.name)
+                if match and match[1] in video_jobs and not (match[2] == "raw.mp4" and video_jobs[match[1]] == "running"):
+                    video_paths.append(path)
+        self._check_video_files(snapshot, {p.name for p in video_paths}, include_video)
+        components = RECOVERY_COMPONENTS + ((VIDEO_COMPONENT,) if include_video else ())
+        version = RECOVERY_VIDEO_BUNDLE_VERSION if include_video else RECOVERY_BUNDLE_VERSION
         with tarfile.open(fileobj=stream, mode="w|gz") as archive:
             archive.add(snapshot, arcname="database/photo_bot.sqlite3", recursive=False)
-            for name in ("private_storage", "private_storage/users"):
+            for name in ("private_storage", *components[1:]):
                 member = tarfile.TarInfo(name)
                 member.type, member.mode = tarfile.DIRTYPE, 0o700
                 archive.addfile(member)
-            for candidate in sorted(self.users_dir.rglob("*")):
+            members = ((p, users_root, RECOVERY_COMPONENTS[1]) for p in sorted(self.users_dir.rglob("*")))
+            for candidate, component_root, component in chain(members, ((p, video_root, VIDEO_COMPONENT) for p in video_paths)):
                 before = candidate.lstat()
                 if stat.S_ISLNK(before.st_mode):
                     raise BackupError("Private storage contains an unsupported symlink")
-                if not candidate.resolve().is_relative_to(users_root):
+                if not candidate.resolve().is_relative_to(component_root):
                     raise BackupError("Private storage path is unsafe")
-                relative = "private_storage/users/" + candidate.relative_to(self.users_dir).as_posix()
+                relative = component + "/" + candidate.resolve().relative_to(component_root).as_posix()
                 member = tarfile.TarInfo(relative)
                 member.mode, member.mtime = 0o600, before.st_mtime
                 if stat.S_ISDIR(before.st_mode):
+                    if component == VIDEO_COMPONENT:
+                        raise BackupError("Recovery video member is not a regular file")
                     member.type, member.mode = tarfile.DIRTYPE, 0o700
                     archive.addfile(member)
                     continue
@@ -572,9 +624,9 @@ class BackupManager:
                     storage_bytes += reader.size
                     storage_files += 1
             manifest = {
-                "format": "ravuna-recovery-v1", "bundle_version": RECOVERY_BUNDLE_VERSION,
+                "format": f"ravuna-recovery-v{version}", "bundle_version": version,
                 "created_at": created_at.isoformat(), "source_revision": source_revision,
-                "included_components": list(RECOVERY_COMPONENTS), "encrypted": True,
+                "included_components": list(components), "encrypted": True,
                 "sqlite": sqlite_status,
                 "private_storage": {"file_count": storage_files, "size_bytes": storage_bytes},
                 "sha256": file_hashes, "secrets_included": False,
@@ -588,6 +640,7 @@ class BackupManager:
             member = tarfile.TarInfo("manifest.json")
             member.mode, member.size = 0o600, len(contents)
             archive.addfile(member, io.BytesIO(contents))
+        return manifest
 
     def _safe_restore_root(self, restore_root: Path) -> Path:
         candidate = restore_root.resolve()
@@ -654,7 +707,7 @@ class BackupManager:
     @classmethod
     def _restore_one_at_a_time(
         cls, stream: BinaryIO, destination: Path, member_limit: int,
-    ) -> dict[str, str]:
+    ) -> tuple[dict[str, str], bool]:
         """Materialize and reread every file, retaining only the SQLite and manifest."""
         hashes: dict[str, str] = {}
         seen: set[str] = set()
@@ -673,10 +726,11 @@ class BackupManager:
                             raise BackupError("Recovery archive contains an unsafe member")
                         seen.add(name)
                         if member.isdir():
-                            if name not in {"private_storage", users} and not name.startswith(users + "/"):
+                            if name not in {"private_storage", users, VIDEO_COMPONENT} and not name.startswith(users + "/"):
                                 raise BackupError("Recovery archive contains an unexpected directory")
                             continue
-                        if name not in {manifest, database} and not name.startswith(users + "/"):
+                        is_video = name.startswith(VIDEO_COMPONENT + "/") and VIDEO_MEDIA.fullmatch(parts[-1]) and len(parts) == 3
+                        if name not in {manifest, database} and not name.startswith(users + "/") and not is_video:
                             raise BackupError("Recovery archive contains an unexpected file")
                         if (member.size > member_limit
                                 or (name == manifest and member.size > 64 * 1024**2)
@@ -703,7 +757,7 @@ class BackupManager:
             if any("/".join(name.split("/")[:i]) in hashes
                    for name in seen for i in range(1, len(name.split("/")))):
                 raise BackupError("Recovery archive has incompatible paths")
-            return hashes
+            return hashes, VIDEO_COMPONENT in seen
         except (tarfile.TarError, OSError, EOFError, zlib.error) as exc:
             reason = _os_reason(exc) if isinstance(exc, OSError) else "archive_integrity"
             raise BackupError(f"Daily recovery restore failed (reason={reason})") from None
@@ -749,7 +803,7 @@ class BackupManager:
                     if _bounded_member_limit is None:
                         self._extract_recovery_stream(stream, destination)
                     else:
-                        restored_hashes = self._restore_one_at_a_time(
+                        restored_hashes, video_on_disk = self._restore_one_at_a_time(
                             stream, destination, _bounded_member_limit,
                         )
 
@@ -769,11 +823,31 @@ class BackupManager:
                     raise BackupError("Recovery manifest is invalid") from exc
                 manifest = self._validate_recovery_manifest(manifest_value)
                 backup_timestamp = manifest.get("created_at")
-                if manifest.get("format") != "ravuna-recovery-v1":
+                if manifest.get("format") != f"ravuna-recovery-v{manifest['bundle_version']}":
                     raise BackupError("Recovery manifest format is unsupported")
                 expected_hashes = manifest.get("sha256")
                 if not isinstance(expected_hashes, dict):
                     raise BackupError("Recovery manifest hashes are invalid")
+                for relative, expected in expected_hashes.items():
+                    parts = relative.split("/")
+                    if (not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
+                            or "\\" in relative or ":" in relative or any(p in {"", ".", ".."} for p in parts)
+                            or (relative != RECOVERY_COMPONENTS[0] and not relative.startswith(RECOVERY_COMPONENTS[1] + "/")
+                                and not (len(parts) == 3 and relative.startswith(VIDEO_COMPONENT + "/")
+                                         and VIDEO_MEDIA.fullmatch(parts[-1])))):
+                        raise BackupError("Recovery manifest contains an invalid component hash")
+                video_path = destination / VIDEO_COMPONENT
+                if restored_hashes is None:
+                    video_on_disk = video_path.is_dir()
+                    if video_path.exists() and not video_on_disk:
+                        raise BackupError("Recovery video component has an invalid type")
+                video_declared = VIDEO_COMPONENT in manifest["included_components"]
+                if video_declared != video_on_disk:
+                    raise BackupError("Recovery video component does not match the manifest")
+                video_names = {name.removeprefix(VIDEO_COMPONENT + "/") for name in expected_hashes
+                               if name.startswith(VIDEO_COMPONENT + "/")}
+                if restored_hashes is None and video_on_disk and {p.name for p in video_path.iterdir()} != video_names:
+                    raise BackupError("Recovery video files do not match the manifest")
                 if restored_hashes is not None and restored_hashes != expected_hashes:
                     raise BackupError("Recovery component integrity check failed")
                 for relative, expected in (expected_hashes.items() if restored_hashes is None else ()):
@@ -786,6 +860,7 @@ class BackupManager:
                 sqlite_status = self._validate_sqlite(
                     destination / "database" / "photo_bot.sqlite3"
                 )
+                video_mp4 = self._check_video_files(destination / RECOVERY_COMPONENTS[0], video_names, video_declared)
                 manifest_sqlite = manifest.get("sqlite")
                 if not isinstance(manifest_sqlite, dict):
                     raise BackupError("Recovery SQLite manifest is invalid")
@@ -810,6 +885,7 @@ class BackupManager:
                     "foreign_key_check": sqlite_status["foreign_key_check"],
                     "commerce_fingerprints": sqlite_status["commerce_fingerprints"],
                     "gallery_files": gallery_files,
+                    "video_mp4_verified": video_mp4,
                     "source_revision": manifest.get("source_revision"),
                     "restore_status": "PASS",
                     "restore_method": "assembled_tree" if restored_hashes is None else "bounded_file_restore",

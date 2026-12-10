@@ -17,6 +17,7 @@ from typing import Any, Optional
 from urllib.parse import quote, unquote, urlsplit
 
 from app.database import ReadOnlyDatabase
+from app.video_profiles import price_label
 
 
 SAMARA = timezone(timedelta(hours=4), name="SAMT")
@@ -134,6 +135,37 @@ class AdminJournal:
                 (bounded,),
             ).fetchall()
         return [self._public_attempt(dict(row)) for row in rows]
+
+    @staticmethod
+    def _video_schema(connection) -> bool:
+        return connection.execute("""SELECT COUNT(*) FROM sqlite_master WHERE type='table'
+                    AND name IN ('video_jobs','video_checkouts','video_alerts')""").fetchone()[0] == 3
+
+    def has_video(self) -> bool:
+        with self.database.read() as connection:
+            return self._video_schema(connection)
+
+    def video_summary(self) -> Optional[dict[str, Any]]:
+        with self.database.read() as connection:
+            if not self._video_schema(connection):
+                return None
+            pilot = "live_pilot_slot" in {column[1] for column in connection.execute("PRAGMA table_info(video_jobs)")}
+            live = bool(pilot and connection.execute("SELECT 1 FROM video_jobs WHERE live_pilot_slot=1").fetchone())
+            scope = "j.live_pilot_slot=1" if live else "1"
+            orders = dict(connection.execute(f"SELECT state, COUNT(*) FROM video_jobs j WHERE {scope} GROUP BY state"))
+            payments = dict(connection.execute(f"""SELECT
+                COUNT(*) AS payments,
+                COALESCE(SUM(j.price_minor),0) AS gross,
+                COALESCE(SUM(CASE WHEN c.refunded_at IS NOT NULL THEN j.price_minor ELSE 0 END),0) AS refunds
+                FROM video_checkouts c JOIN video_jobs j ON j.id=c.job_id WHERE c.paid_at IS NOT NULL AND {scope}""").fetchone())
+            expense = dict(connection.execute(f"""SELECT COALESCE(SUM(cost_micros),0) AS metered,
+                COALESCE(SUM(CASE WHEN start_day IS NOT NULL AND cost_micros IS NULL THEN 1 ELSE 0 END),0)
+                    AS unmetered FROM video_jobs j WHERE {scope}""").fetchone())
+            alerts = [dict(row) for row in connection.execute(f"""SELECT a.invoice_id,a.code,a.attempted_at,a.sent_at
+                      FROM video_alerts a JOIN video_checkouts c ON a.invoice_id=c.invoice_id
+                      JOIN video_jobs j ON j.id=c.job_id WHERE {scope}
+                      ORDER BY a.created_at DESC,a.invoice_id DESC LIMIT 50""")]
+        return {"orders": orders, **payments, **expense, "alerts": alerts, "live": live}
 
     def get(self, attempt_id: str) -> Optional[dict[str, Any]]:
         if not ATTEMPT_ID_RE.fullmatch(attempt_id):
@@ -275,7 +307,7 @@ def _badge(status: str) -> str:
     return f"<span class='badge {css}'>{html.escape(status)}</span>"
 
 
-def render_index(attempts: list[dict[str, Any]]) -> bytes:
+def render_index(attempts: list[dict[str, Any]], *, video=False) -> bytes:
     cards: list[str] = []
     for attempt in attempts:
         media: list[str] = []
@@ -303,9 +335,30 @@ def render_index(attempts: list[dict[str, Any]]) -> bytes:
     return _page(
         "Журнал обработок",
         "<main class='shell'><header class='top'><div><div class='eyebrow'>Ravuna · private admin</div>"
-        "<h1>Журнал обработок</h1><div class='muted'>Последние запросы, новые сверху · время Самары</div></div>"
+        "<h1>Журнал обработок</h1><div class='muted'>Последние запросы, новые сверху · время Самары</div>"
+        + ("<a href='/video'>Видеозаказы</a>" if video else "") + "</div>"
         f"<div class='count'>{len(attempts)} из 100</div></header><section class='grid'>{content}</section></main>",
     )
+
+
+def render_video_summary(stats: dict[str, Any]) -> bytes:
+    def rub(n):
+        return f"{n // 100},{n % 100:02d} ₽"
+
+    jobs = "".join(f"<li>{html.escape(state)}: {count}</li>" for state, count in sorted(stats["orders"].items()))
+    alerts = "".join(f"<li>№{a['invoice_id']} · {html.escape(a['code'])} · "
+                     f"{'отправлено' if a['sent_at'] else 'результат отправки неизвестен' if a['attempted_at'] else 'ожидает отправки'}</li>"
+                     for a in stats["alerts"])
+    spend = f"{stats['metered'] // 1_000_000}.{stats['metered'] % 1_000_000:06d}"
+    return _page("Видеозаказы", "<main class='shell'><a class='back' href='/'>← Журнал фото</a>"
+                 f"<h1>Видеозаказы · {'закрытый пилот' if stats.get('live') else 'песочница'}</h1>"
+                 f"<p>Тариф новых заказов: {price_label()} за видео.</p>"
+                 f"<p>Заказов: {sum(stats['orders'].values())}; подтверждённых оплат: {stats['payments']}. "
+                 f"Валовая выручка: {rub(stats['gross'])}; возвраты: {rub(stats['refunds'])}; "
+                 f"после возвратов: {rub(stats['gross'] - stats['refunds'])}.</p>"
+                 f"<p>Расходы по подтверждённому usage: {spend} USD; "
+                 f"начатых заказов без известной стоимости: {stats['unmetered']}.</p>"
+                 f"<ul>{jobs}</ul><h2>Последние уведомления</h2><ul>{alerts}</ul></main>")
 
 
 def render_detail(attempt: dict[str, Any]) -> bytes:
@@ -397,8 +450,15 @@ class AdminJournalServer:
                     self._bytes(
                         HTTPStatus.OK,
                         "text/html; charset=utf-8",
-                        render_index(journal.latest(100)),
+                        render_index(journal.latest(100), video=journal.has_video()),
                     )
+                    return
+                if route == "/video":
+                    stats = journal.video_summary()
+                    if stats is None:
+                        self._not_found()
+                    else:
+                        self._bytes(HTTPStatus.OK, "text/html; charset=utf-8", render_video_summary(stats))
                     return
                 match = re.fullmatch(r"/attempt/([^/]+)", route)
                 if match:

@@ -15,6 +15,95 @@
 
 ## Provider configuration
 
+Ravuna Video is for real photos, including family photos and photos of children.
+The buyer must be an adult. Where a child is depicted, the system requires the
+legal representative's consent and a separately verified basis for their authority.
+Synthetic inputs are used for automated tests, not as a product restriction.
+The closed production pilot is disabled by default and has no deployment GO.
+Its 199 ₽ invoice uses the shared invoice allocator, a separate video_jobs
+table and signed ResultURL; it never grants or consumes photo credits.
+The provider switch and budget default to off/zero. No production deployment
+or Google approval is implied. Interrupted generation/delivery is held for
+review; `python -m app.video_operator` can re-export an already received local
+MP4 without calling Gemini again, or
+record a refund already confirmed by the payment provider locally, without
+sending any refund request.
+The result has no Ravuna overlay; the exporter does not attempt to remove SynthID.
+Video can reuse only unlocked gallery originals, without consuming another right.
+The versioned profile selects duration, the receipt item, the expense reserve
+and export limits; all new orders cost 199 ₽, including both Ozon formats and
+Wildberries. Checkout, receipt and signed callback use the stored invoice
+amount. Legacy 149 ₽ sandbox invoices are not reopened or renewed; valid late
+callbacks are reconciled at their original amount without changing paid records.
+Default and Wildberries orders
+are 6 seconds at 720×1280 (9:16); Wildberries exports at 25 fps and at most
+50 MB. Ozon video covers use 8 seconds, no padding, and at most 20 MB.
+Use 900×1200 (3:4) by default; 1080×1080 (1:1) is only for a category where
+the seller cabinet confirms square video covers.
+Gemini receives 720p vertical input parameters for all profiles; Ozon output
+is cropped and scaled locally. The source shot should keep the product centered
+and be intelligible without audio. Modes: music, natural sounds, Russian
+voice-over (short text, numbers in words), and no sound.
+`ffmpeg` and `ffprobe` on PATH are required for new checkouts; sounding results
+need audible AAC, and silent results have no audio track. At Standard Omni 1.2
+pricing, video output costs about $0.417 for 6s or $0.556 for 8s, before
+input/thinking. There is no separate published price for its embedded audio.
+The worker reserves $0.60 / $0.80 respectively, so an Ozon checkout
+needs a daily budget of at least $0.80.
+Video checkout reserves capacity atomically before issuing a 30-minute link.
+Paid queue holds and unexpired checkout holds carry across UTC midnight;
+the daily spending limit also applies at generation time. Sandbox permits a
+renewal; the live pilot never renews or issues a second invoice. A late signed
+ResultURL remains authoritative even after stopping the pilot. Sandbox double
+payments on renewed invoices are recorded without a second video entitlement.
+Unpaid source media and instructions are removed after the link expires plus
+24 hours, while the callback mapping remains. If the source is no longer
+available when a confirmed payment arrives, the order is held for support.
+The read-only private admin route `/video` lists order states, confirmed gross
+and refunds, metered expenses, operations without measured costs, and alerts.
+Problem notifications are sent only to the configured MAX owner;
+uncertain notification delivery remains visible in admin rather than being
+blindly re-sent. The video flow and delivery are restricted to the bot dialog.
+The bot reads the separately staged, rights-cleared demo MP4s from
+`data/video-demo`; Wildberries and the two Ozon formats use separate files.
+No demo assets are deployed by this draft. The future owner-only live check is
+one 199 ₽ purchase after a separate release GO; no live payment is authorized here.
+
+Real-photo processing is off without an operator-reviewed private
+`data/video-transfer-policy.json` and matching `RAVUNA_VIDEO_REAL_PHOTO_POLICY_SHA256`.
+The policy supplies `revision`, `offer_revision`, `offer_notice`, `recipient`,
+`countries`, `processing_notice`, `transfer_notice`, `withdrawal_contact` and
+`subjects` (`self_adult`, `other_adults`, `guardian`). Production additionally
+requires `live_pilot_approved: true` and a private `approval_reference` to the
+verified release record. Never use fixture policy text in production.
+For `other_adults` / `guardian`, `reviewed_sources` maps the SHA-256 of the
+normalized private JPEG to its approved subject category. Obtain and preserve
+the underlying rights evidence separately; a UI declaration does not prove it.
+Derive the digest from the exact reviewed upload (or exact unlocked original)
+with `python -m app.video_operator source-digest <private-file>` on the same
+runtime. This reads locally and creates no copy or API request.
+Keep the reviewed policy text privately by version and hash, outside Git.
+
+The bot records distinct acknowledgements (adult buyer, rights, processing,
+transfer and acceptance of the versioned offer) before taking an image in the
+video flow; synthetic checkout cannot reuse a gallery item. Real orders bind
+the consent and policy to the source fingerprint
+and recheck authorization before payment and Gemini submission. Withdrawal or
+an invalid/stale policy blocks new egress; a signed late payment is still
+recorded and held for reconciliation. Revocation does not recall a request
+already sent. No real images are used by tests. A policy pin is a release
+control, not evidence that the underlying provider or legal conditions are met.
+
+Production uses the existing Robokassa merchant and public MAX bot without
+changing either mode or the photo owner/allowlist. The only pilot actor is
+`RAVUNA_VIDEO_PRODUCTION_OWNER_USER_ID`, which must be an existing MAX owner.
+The approved project key is set in `RAVUNA_VIDEO_GEMINI_API_KEY`; production
+never falls back to the photo provider key. A unique durable slot limits the
+pilot to one invoice and at most one generation attempt across restarts. It is
+not reset after expiry, withdrawal, refund or an ambiguous provider response.
+The payment URL is a private bearer link; do not share it. A payment alone
+cannot change the job owner, source or delivery chat.
+
 - Provider: Robokassa.
 - Production mode uses SHA-256.
 - Receipt item is package-specific, quantity 1, tax `none`, with exact sum

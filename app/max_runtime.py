@@ -46,7 +46,7 @@ def run_webhook(settings: Settings, stop_event: threading.Event) -> int:
         raise MaxTransportError("Webhook configuration incomplete", kind="configuration_missing")
     with SingleInstanceLock(settings.max_poll_lock_path):
         application, client, _store = build_max_application(settings)
-        listener = payment = None
+        listener = payment = video = None
         try:
             database = application.database
             inbox = MaxInbox(database)
@@ -63,6 +63,11 @@ def run_webhook(settings: Settings, stop_event: threading.Event) -> int:
                     on_paid=application.on_result_paid,
                 )
                 payment.start()
+            if getattr(getattr(application, "payments", None), "video", None) is not None:
+                from app.video_max import VideoWorker
+
+                video = VideoWorker(application)
+                video.start()
             listener.start()
             LOGGER.info("MAX webhook started (loopback ingress)")
             while not stop_event.is_set():
@@ -71,6 +76,8 @@ def run_webhook(settings: Settings, stop_event: threading.Event) -> int:
                 if not inbox.handle_next(application):
                     stop_event.wait(0.5)
         finally:
+            if video is not None:
+                video.close()
             if listener is not None:
                 listener.stop()
             if payment is not None:
@@ -129,6 +136,7 @@ def run_polling(settings: Settings, stop_event: threading.Event) -> int:
     )
     application = None
     payment_webhook = None
+    video = None
     if not settings.max_poll_observe_only:
         if not settings.max_owner_user_ids:
             client.close()
@@ -160,6 +168,11 @@ def run_polling(settings: Settings, stop_event: threading.Event) -> int:
                     ),
                 )
                 payment_webhook.start()
+            if getattr(getattr(application, "payments", None), "video", None) is not None:
+                from app.video_max import VideoWorker
+
+                video = VideoWorker(application)
+                video.start()
             runtime_database = application.database if application is not None else database
             crash_recovery = runtime_database.recover_interrupted_runtime()
             if any(crash_recovery.values()):
@@ -329,6 +342,8 @@ def run_polling(settings: Settings, stop_event: threading.Event) -> int:
                     )
                     stop_event.wait(settings.max_poll_retry_seconds)
     finally:
+        if video is not None:
+            video.close()
         if payment_webhook is not None:
             payment_webhook.stop()
         client.close()

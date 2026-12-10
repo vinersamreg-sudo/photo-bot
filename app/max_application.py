@@ -272,6 +272,11 @@ class MaxApplication:
         self.feedback = FeedbackService(database)
         self.telemetry = TelemetryRecorder(database)
         self.payments = payment_service or build_payment_service(settings, database)
+        self.video_flow = None
+        if getattr(self.payments, "video", None) is not None:
+            from app.video_max import VideoFlow
+
+            self.video_flow = VideoFlow(self)
         self.ui = MaxUiShell(database, transport, self.store)
         self.work_gallery = WorkGallery(database, settings.temp_dir)
         self.attribution = AttributionService(database)
@@ -631,6 +636,8 @@ class MaxApplication:
             event.event_type == "bot_started"
             or text.casefold() in {"/start", "старт"}
         )
+        if self.video_flow and self.video_flow.handle(event, dialog):
+            return
         # A plain HTTPS reopen can produce a bare bot_started. Preserve the
         # active checkout/result; explicit /start and attributed links still work.
         if (self.settings.max_single_screen_ui_enabled and event.event_type == "bot_started"
@@ -1306,6 +1313,8 @@ class MaxApplication:
                 self._record_payment_preparation_failure(exc)
                 LOGGER.warning("Start payment offer is temporarily unavailable")
         view = self._main_view(balance, originals, payment_url, payment_status_action)
+        if self.video_flow and self.video_flow.allowed(user_id):
+            view = View(view.text, (Button("🎬 Создать видео", "video:menu"), *view.buttons))
         if balance == 0:
             view = View(view.text, self._direct_payment_choices(
                 view.buttons, account_id, event_key, account_purchase=True,
