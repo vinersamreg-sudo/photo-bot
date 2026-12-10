@@ -84,7 +84,9 @@ class VideoPilotTests(unittest.TestCase):
         return replace(self.jobs.settings, app_env="production", robokassa_mode="production",
                        robokassa_production_approved=True, video_production_pilot=True,
                        max_owner_user_ids=("test-owner", "other-owner"), video_production_owner_user_id="test-owner",
-                       video_gemini_api_key="fake-video-key", max_single_screen_ui_enabled=True,
+                       video_gateway_approved=True, ai_gateway_url="https://127.0.0.1",
+                       ai_gateway_ca="fixture-ca", ai_gateway_cert="fixture-cert", ai_gateway_key="fixture-key",
+                       max_single_screen_ui_enabled=True,
                        max_poll_observe_only=False, payment_webhook_enabled=True, payment_webhook_listener_enabled=True)
 
     def live_service(self, settings):

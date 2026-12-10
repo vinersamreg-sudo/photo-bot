@@ -12,10 +12,12 @@ import json
 import re
 import sqlite3
 import ssl
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from socketserver import ThreadingMixIn
 from types import SimpleNamespace
 from urllib.error import HTTPError
 from urllib.parse import urlsplit
@@ -27,6 +29,8 @@ from app.ai_diagnostics import (OBSERVED, Trace, attempt_number, fault, image_me
                                 status_code, upstream_fields)
 from app.domain import PolicyRejectedError, ProviderQuotaError, ProviderResult, ProviderTimeoutError, ProviderUnavailableError
 from app.image_provider import OpenAIImageProvider, _resolve_output_size
+from app.video_gateway import MAX_REQUEST as VIDEO_MAX_REQUEST
+from app.video_gateway import VIDEO_GENERATE, VIDEO_METADATA, VideoGateway
 
 PATH = "/v1/edit"
 CLIENT_NAME = ("DNS", "ravuna-core.internal")
@@ -218,7 +222,8 @@ def _read_reply_body(response):
     return raw
 
 
-def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key: str):
+def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key: str,
+          video: VideoGateway | None = None):
     if not _private_address(address):
         raise ValueError("AI gateway requires a loopback or private tunnel bind address")
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -226,6 +231,7 @@ def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key:
     tls.verify_mode = ssl.CERT_REQUIRED
     tls.load_verify_locations(cafile=ca)
     tls.load_cert_chain(cert, key)
+    photo_slot, video_slot = threading.Lock(), threading.Lock()
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *_args):
@@ -240,7 +246,59 @@ def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key:
             self.end_headers()
             _write_reply_body(self.connection, self.wfile, data, started + REPLY_MAX_SECONDS)
 
+        def do_GET(self):
+            if self.path.startswith("/v1/video/"):
+                return self._video()
+            return self.send_error(501, "Unsupported method ('GET')")
+
         def do_POST(self):
+            if self.path.startswith("/v1/video/"):
+                return self._video()
+            # Keep the existing photo handler and in-memory replay state serialized.
+            with photo_slot:
+                return self._photo()
+
+        def _video(self):
+            if CLIENT_NAME not in self.connection.getpeercert().get("subjectAltName", ()):
+                return self.reply(403, b"{}")
+            if video is None:
+                return self.reply(404, b"{}")
+            metadata = self.command == "GET" and self.path == VIDEO_METADATA
+            generation = self.command == "POST" and self.path == VIDEO_GENERATE
+            if not (metadata or generation):
+                return self.reply(404, b"{}")
+            if generation and not video.generation_enabled:
+                return self.reply(403, b"{}")
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get_all("Transfer-Encoding"):
+                return self.reply(400, b"{}")
+            if metadata and lengths not in ([], ["0"]):
+                return self.reply(400, b"{}")
+            if not video_slot.acquire(blocking=False):
+                return self.reply(409, b"{}")
+            try:
+                if metadata:
+                    return self.reply(*video.metadata())
+                operations = self.headers.get_all("X-Ravuna-Operation", [])
+                if (len(operations) != 1 or len(lengths) != 1
+                        or not re.fullmatch(r"[0-9]{1,9}", lengths[0])
+                        or self.headers.get_content_type() != "application/json"):
+                    return self.reply(400, b"{}")
+                length = int(lengths[0])
+                if not 0 < length <= VIDEO_MAX_REQUEST:
+                    return self.reply(413, b"{}")
+                raw = bytearray()
+                deadline = time.monotonic() + 25
+                while len(raw) < length:
+                    chunk = self.rfile.read1(min(REPLY_CHUNK, length - len(raw)))
+                    if not chunk or time.monotonic() > deadline:
+                        return self.reply(400, b"{}")
+                    raw.extend(chunk)
+                return self.reply(*video.generate(operations[0], raw))
+            finally:
+                video_slot.release()
+
+        def _photo(self):
             trace = Trace(self.headers.get("X-Ravuna-Operation"), "hetzner_gateway")
             attempt = attempt_number(self.headers.get("X-Ravuna-Attempt"))
             def respond(status, body, category):
@@ -285,7 +343,11 @@ def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key:
 
     class Server(HTTPServer):
         def service_actions(self):
-            gateway.expire()
+            if photo_slot.acquire(blocking=False):
+                try:
+                    gateway.expire()
+                finally:
+                    photo_slot.release()
 
         def get_request(self):
             conn, peer = super().get_request()
@@ -304,7 +366,10 @@ def serve(gateway: Gateway, address: str, port: int, *, ca: str, cert: str, key:
             # Don't dump exception bodies, request contents or peer identifiers.
             pass
 
-    return Server((address, port), Handler)
+    class VideoServer(ThreadingMixIn, Server):
+        daemon_threads = True
+
+    return (VideoServer if video is not None else Server)((address, port), Handler)
 
 
 class _NoRedirect(HTTPRedirectHandler):
@@ -452,9 +517,14 @@ def main():
     parser.add_argument("--bind", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=9443)
     parser.add_argument("--state", type=Path, required=True)
+    parser.add_argument("--video-gemini-env", type=Path)
+    parser.add_argument("--video-state", type=Path, help="Enables video POST using a private independent replay journal")
     for option in ("ca", "cert", "key", "model"):
         parser.add_argument(f"--{option}", required=True)
     args = parser.parse_args()
+    if args.video_state and (not args.video_gemini_env or args.mock
+                             or args.video_state.resolve() == args.state.resolve()):
+        parser.error("Video generation needs a protected Gemini source, live gateway and separate journal")
     if args.mock:
         provider = OpenAIImageProvider(mock_openai(), args.model, quality="medium")
     else:
@@ -475,7 +545,15 @@ def main():
             size=cfg.image_edit_size, input_fidelity=cfg.image_edit_input_fidelity,
             output_format=cfg.image_edit_output_format,
         )
-    with serve(Gateway(args.state, provider), args.bind, args.port, ca=args.ca, cert=args.cert, key=args.key) as server:
+    video = None
+    if args.video_gemini_env:
+        from dotenv import dotenv_values
+
+        # This source stays on Hetzner, is not logged and is not sent to VDSina.
+        values = dotenv_values(args.video_gemini_env, interpolate=False)
+        video = VideoGateway(values.get("GEMINI_API_KEY"), state=args.video_state)
+    with serve(Gateway(args.state, provider), args.bind, args.port, ca=args.ca, cert=args.cert,
+               key=args.key, video=video) as server:
         server.serve_forever()
 
 

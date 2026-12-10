@@ -14,7 +14,7 @@ from app.video_orders import KINDS, MAX_INPUT_BYTES, TERMS_VERSION, VideoCheckou
 from app.video_privacy import REAL_TERMS_VERSION, SUBJECTS, load_policy, permits, pilot_owner
 from app.video_profiles import (AUDIO_LABELS, DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES,
                                 price_label, validate_audio, voice_limit)
-from app.video_provider import GeminiOmni
+from app.video_provider import GeminiOmni, RemoteGeminiOmni
 
 LOG = logging.getLogger(__name__)
 BACK = Button("← В главное меню", "nav:back:main")
@@ -388,8 +388,9 @@ class VideoWorker:
 
     def _run(self):
         s = self.app.settings
-        key = self.jobs.provider_key()
-        adapter = GeminiOmni(key) if s.video_provider_enabled and key else None
+        adapter = None
+        if s.video_provider_enabled and self.jobs.provider_configured():
+            adapter = RemoteGeminiOmni(s) if self.jobs.production else GeminiOmni(s.gemini_api_key)
         owner = pilot_owner(s) if self.jobs.production else min(s.max_owner_user_ids, default=None)
         label = "закрытый пилот" if self.jobs.production else "песочница"
         next_retention = 0.0

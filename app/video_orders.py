@@ -197,8 +197,11 @@ class VideoOrders:
                     and s.payments_enabled and s.payment_webhook_enabled and s.payment_webhook_listener_enabled
                     and s.max_single_screen_ui_enabled and not s.max_poll_observe_only)
 
-    def provider_key(self):
-        return self.settings.video_gemini_api_key if self.production else self.settings.gemini_api_key
+    def provider_configured(self):
+        from app.video_provider import video_gateway_configured
+
+        return (video_gateway_configured(self.settings) if self.production
+                else bool(self.settings.gemini_api_key))
 
     def _file(self, key: str, suffix: str) -> Path:
         if re.fullmatch(r"[a-f0-9]{32}", key) is None:
@@ -341,7 +344,7 @@ class VideoOrders:
         ))
 
     def can_export(self, profile):
-        return bool(self.provider_key()
+        return bool(self.provider_configured()
                     and self.settings.video_daily_budget_cents * 10_000 >= PROFILES[profile].reserve_micros
                     and export_available())
 
@@ -434,7 +437,7 @@ class VideoOrders:
     def claim(self):
         day = self.clock().date().isoformat()
         limit = self.settings.video_daily_budget_cents * 10_000
-        if not (self.settings.video_provider_enabled and limit and self.provider_key()
+        if not (self.settings.video_provider_enabled and limit and self.provider_configured()
                 and (self.live_access() if self.production else self.settings.video_enabled)):
             return None
         with self.db.transaction() as con:
@@ -480,7 +483,7 @@ class VideoOrders:
                         or (self.production and (not self.live_access() or not self.settings.video_provider_enabled))):
                     self._failure(key, "review", "transfer_blocked")
                     return
-            result = adapter.generate(image, prompt, profile)
+            result = adapter.generate(image, prompt, profile, operation_id=key)
             with self.db.transaction() as con:
                 con.execute("""UPDATE video_jobs SET usage_json=?,cost_micros=?,elapsed_ms=?
                                WHERE id=? AND state='running'""",

@@ -10,10 +10,11 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase, skipUnless
 from unittest.mock import Mock, patch
 from urllib.error import URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPSHandler, ProxyHandler, Request, build_opener
 
 from PIL import Image
 
@@ -103,7 +104,8 @@ class RuAiGatewayTests(TestCase):
             return subprocess.run(["openssl", *args], cwd=self.root, check=True, capture_output=True)
 
         run("req", "-new", "-x509", "-nodes", "-newkey", "rsa:2048", "-days", "1",
-            "-subj", "/CN=synthetic-root", "-out", "ca.pem", "-keyout", "ca.key")
+            "-subj", "/CN=synthetic-root", "-addext", "keyUsage=critical,keyCertSign,cRLSign",
+            "-out", "ca.pem", "-keyout", "ca.key")
         for name, ext in (("server", "subjectAltName=IP:127.0.0.1\nextendedKeyUsage=serverAuth"),
                           ("client", "subjectAltName=DNS:ravuna-core.internal\nextendedKeyUsage=clientAuth"),
                           ("wrong", "subjectAltName=DNS:wrong.internal\nextendedKeyUsage=clientAuth")):
@@ -112,9 +114,21 @@ class RuAiGatewayTests(TestCase):
             (self.root / "ext").write_text(ext, encoding="ascii")
             run("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
                 "-CAcreateserial", "-out", f"{name}.pem", "-days", "1", "-extfile", "ext")
+        from app.video_gateway import MODEL, VIDEO_GENERATE, VIDEO_METADATA
+
+        pending, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def metadata():
+            pending.set()
+            if not release.wait(5):
+                return 504, b"{}"
+            return 200, json.dumps({"name": f"models/{MODEL}"}).encode()
+
+        video = SimpleNamespace(metadata=metadata, generation_enabled=False)
         server = serve(Gateway(self.journal, self.provider), "127.0.0.1", 0,
                        ca=str(self.root / "ca.pem"), cert=str(self.root / "server.pem"),
-                       key=str(self.root / "server.key"))
+                       key=str(self.root / "server.key"), video=video)
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         self.addCleanup(server.server_close)
@@ -127,16 +141,52 @@ class RuAiGatewayTests(TestCase):
                             ai_gateway_cert=str(self.root / "client.pem"), ai_gateway_key=str(self.root / "client.key"))
         source = self.root / "synthetic.png"
         source.write_bytes(png())
-        self.assertTrue(RemoteImageProvider(settings).edit(source, "Пример").image_bytes.startswith(b"\x89PNG"))
+        trusted = ssl.create_default_context(cafile=settings.ai_gateway_ca)
+        trusted.load_cert_chain(settings.ai_gateway_cert, settings.ai_gateway_key)
+        video_opener = build_opener(ProxyHandler({}), HTTPSHandler(context=trusted))
+        from concurrent.futures import ThreadPoolExecutor
+        from urllib.error import HTTPError
+
+        def get_metadata():
+            with video_opener.open(settings.ai_gateway_url + VIDEO_METADATA, timeout=7) as reply:
+                return json.load(reply)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            response = pool.submit(get_metadata)
+            try:
+                if not pending.wait(4):
+                    response.result(timeout=0)
+                    self.fail("Video request did not reach the handler")
+                self.assertTrue(RemoteImageProvider(settings).edit(source, "Пример").image_bytes.startswith(b"\x89PNG"))
+            finally:
+                release.set()
+            self.assertEqual(response.result(), {"name": f"models/{MODEL}"})
+        with self.assertRaises(HTTPError) as error:
+            video_opener.open(Request(settings.ai_gateway_url + VIDEO_GENERATE, data=b""), timeout=2)
+        self.assertEqual(error.exception.code, 403)
+        from app.video_provider import RemoteGeminiOmni
+
+        fake_mp4 = b"\x00\x00\x00\x18ftypisomsynthetic"
+        fixture = {"status": "completed", "steps": [{"type": "model_output", "content": [
+            {"type": "video", "mime_type": "video/mp4", "data": base64.b64encode(fake_mp4).decode()}]}]}
+        video.generate = Mock(return_value=(200, json.dumps(fixture).encode()))
+        video.generation_enabled = True
+        edited = RemoteGeminiOmni(replace(settings, video_gateway_approved=True))
+        self.assertEqual(edited.generate(source, "synthetic", operation_id="a" * 32).mp4, fake_mp4)
+        self.assertEqual(video.generate.call_args.args[0], "a" * 32)
+        self.assertEqual(json.loads(video.generate.call_args.args[1])["model"], MODEL)
         from app.domain import ProviderUnavailableError
         wrong = replace(settings, ai_gateway_cert=str(self.root / "wrong.pem"), ai_gateway_key=str(self.root / "wrong.key"))
         with self.assertRaises(ProviderUnavailableError):
             RemoteImageProvider(wrong).edit(source, "Пример")
         # TLS 1.3 may reject the missing certificate after connect, while
         # urllib is reading the response, without wrapping the SSL exception.
-        with self.assertRaises((URLError, ssl.SSLError)):
-            urlopen(Request(settings.ai_gateway_url + "/v1/edit", data=self.request()), timeout=2,
-                    context=ssl.create_default_context(cafile=settings.ai_gateway_ca))
+        no_identity = build_opener(ProxyHandler({}), HTTPSHandler(
+            context=ssl.create_default_context(cafile=settings.ai_gateway_ca)))
+        for request in (Request(settings.ai_gateway_url + "/v1/edit", data=self.request()),
+                        settings.ai_gateway_url + VIDEO_METADATA):
+            with self.assertRaises((URLError, ssl.SSLError, ConnectionResetError)):
+                no_identity.open(request, timeout=2)
         self.assertEqual(self.mock.images.edit.call_count, 1)
 
         from app.database import Database

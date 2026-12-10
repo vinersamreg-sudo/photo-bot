@@ -97,8 +97,8 @@ control, not evidence that the underlying provider or legal conditions are met.
 Production uses the existing Robokassa merchant and public MAX bot without
 changing either mode or the photo owner/allowlist. The only pilot actor is
 `RAVUNA_VIDEO_PRODUCTION_OWNER_USER_ID`, which must be an existing MAX owner.
-The approved project key is set in `RAVUNA_VIDEO_GEMINI_API_KEY`; production
-never falls back to the photo provider key. A unique durable slot limits the
+The approved project key stays on the private mTLS Gemini Video gateway;
+production cannot fall back to a direct Google call. A unique durable slot limits the
 pilot to one invoice and at most one generation attempt across restarts. It is
 not reset after expiry, withdrawal, refund or an ambiguous provider response.
 The payment URL is a private bearer link; do not share it. A payment alone
