@@ -18,6 +18,7 @@ from PIL import Image, ImageOps
 from app.robokassa import RobokassaPaymentRequest
 from app.video_export import VideoExportError, available as export_available, export_video, validate_final
 from app.video_privacy import REAL_TERMS_VERSION, load_policy, permits, pilot_owner
+from app.pd_consent import OFFER_REVISION, accepted, load_consent, offer_accepted, photo_scope
 from app.video_profiles import DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES, generation_prompt, validate_audio
 from app.video_provider import VideoProviderError
 
@@ -193,7 +194,9 @@ class VideoOrders:
 
     def live_access(self):
         s = self.settings
+        policy = load_consent(s)
         return bool(self.production and s.video_production_pilot and pilot_owner(s) and load_policy(s)
+                    and policy and {"gemini_video", photo_scope(s)} <= policy["scopes"].keys()
                     and s.payments_enabled and s.payment_webhook_enabled and s.payment_webhook_listener_enabled
                     and s.max_single_screen_ui_enabled and not s.max_poll_observe_only)
 
@@ -254,13 +257,13 @@ class VideoOrders:
             terms = TERMS_VERSION
             proof = None
             if transfer_consent is not None:
-                if not self._is_real_photo_owner(con, user_id) or not permits(self.settings, transfer_consent, digest):
+                if not self._real_photo_allowed(con, user_id, transfer_consent, digest):
                     raise ValueError("Real photo release not authorized")
                 terms = REAL_TERMS_VERSION
-                proof = json.dumps({key: transfer_consent[key] for key in (
-                    "subject", "revision", "policy_sha256", "buyer_adult_at", "rights_at", "processing_at", "transfer_at",
-                    "offer_revision", "offer_at",
-                )}, separators=(",", ":"))
+                keys = ("subject", "revision", "policy_sha256", "buyer_adult_at", "rights_at", "offer_revision")
+                keys += (("pd_acceptance_id",) if self.production or self.settings.pd_consent_policy_sha256 else
+                         ("processing_at", "transfer_at", "offer_at"))
+                proof = json.dumps({key: transfer_consent[key] for key in keys}, separators=(",", ":"))
             invoice = self.new_invoice(con, now)
             token = secrets.token_hex(16)
             con.execute("""INSERT INTO video_jobs(id,user_id,kind,instruction,input_sha256,terms_version,agreed_at,
@@ -348,10 +351,18 @@ class VideoOrders:
                     and self.settings.video_daily_budget_cents * 10_000 >= PROFILES[profile].reserve_micros
                     and export_available())
 
-    def _is_real_photo_owner(self, connection, user_id):
+    def _real_photo_allowed(self, connection, user_id, proof, digest):
+        if not permits(self.settings, proof, digest):
+            return False
         actor = connection.execute("SELECT platform_user_id FROM users WHERE id=? AND platform='max'",
                                    (user_id,)).fetchone()
-        return actor is not None and actor[0] == pilot_owner(self.settings)
+        if actor is None or actor[0] != pilot_owner(self.settings):
+            return False
+        if self.production or self.settings.pd_consent_policy_sha256:
+            return (proof["offer_revision"] == OFFER_REVISION and offer_accepted(connection, actor[0])
+                    and accepted(connection, actor[0], load_consent(self.settings), "gemini_video")
+                    == proof["pd_acceptance_id"])
+        return True
 
     def transfer_allowed(self, row, *, connection=None):
         if row["terms_version"] != REAL_TERMS_VERSION:
@@ -363,12 +374,10 @@ class VideoOrders:
             proof = json.loads(row["transfer_consent"])
         except (ValueError, TypeError):
             return False
-        if not permits(self.settings, proof, row["input_sha256"]):
-            return False
         if connection is not None:
-            return self._is_real_photo_owner(connection, row["user_id"])
+            return self._real_photo_allowed(connection, row["user_id"], proof, row["input_sha256"])
         with self.db.read() as con:
-            return self._is_real_photo_owner(con, row["user_id"])
+            return self._real_photo_allowed(con, row["user_id"], proof, row["input_sha256"])
 
     def revoke_transfer(self, user_id, token):
         with self.db.transaction() as con:

@@ -72,7 +72,7 @@ one 199 ₽ purchase after a separate release GO; no live payment is authorized 
 Real-photo processing is off without an operator-reviewed private
 `data/video-transfer-policy.json` and matching `RAVUNA_VIDEO_REAL_PHOTO_POLICY_SHA256`.
 The policy supplies `revision`, `offer_revision`, `offer_notice`, `recipient`,
-`countries`, `processing_notice`, `transfer_notice`, `withdrawal_contact` and
+`countries`, `withdrawal_contact` and
 `subjects` (`self_adult`, `other_adults`, `guardian`). Production additionally
 requires `live_pilot_approved: true` and a private `approval_reference` to the
 verified release record. Never use fixture policy text in production.
@@ -84,14 +84,44 @@ with `python -m app.video_operator source-digest <private-file>` on the same
 runtime. This reads locally and creates no copy or API request.
 Keep the reviewed policy text privately by version and hash, outside Git.
 
-The bot records distinct acknowledgements (adult buyer, rights, processing,
-transfer and acceptance of the versioned offer) before taking an image in the
-video flow; synthetic checkout cannot reuse a gallery item. Real orders bind
-the consent and policy to the source fingerprint
-and recheck authorization before payment and Gemini submission. Withdrawal or
-an invalid/stale policy blocks new egress; a signed late payment is still
-recorded and held for reconciliation. Revocation does not recall a request
-already sent. No real images are used by tests. A policy pin is a release
+Production uses one consent for photo and video, accepted apart from the
+offer and reused for any scope in the accepted revision. Stage the reviewed
+private `data/pd-consent-policy.json` with `revision`, `document_sha256` (the
+SHA-256 of the approved immutable consent HTML) and `scopes`. Each scope maps
+to `{"name":"<verified recipient>","countries":["<ISO country>"]}`. Include the
+configured photo scope and `gemini_video` for the live pilot; `nanobanana`
+uses the `gemini_photo` scope. Serve and verify the versioned document at
+`/legal/personal-data-<revision>.html` before setting
+`RAVUNA_PDN_POLICY_SHA256` to the file hash. Keep the consent manifest unchanged
+unless the operative consent changes; archive the approved HTML and manifest
+by their hashes. No legacy acceptance is promoted to the new revision. Without
+the pin, the live video pilot is off; existing consent/withdrawal history is
+never treated as approval for a different version. Keep
+`RAVUNA_PDN_PHOTO_ROLLOUT=false` for the owner-only pilot so clients remain on
+their existing photo flow. Switch it on for the unified public photo rollout
+only once the approved public package is served.
+
+Preflight: verify that the published hashes match the manifest, that only the
+named owner sees video, and that photo orders still use the existing merchant
+and AI path. Keep the existing Gemini gateway approval, test-free live
+checkout, one-slot, and worker controls. Confirm the provider's age conditions
+for the audience (18+ requester, distinct from the age of a person in a photo).
+The regulator filings and provider paperwork are tracked separately; they are
+not runtime flags and do not replace the operator's release decision for
+actual transfer. Stop new video sales and submissions using the existing
+video flags; keep signed late-payment reconciliation. Do not remove the
+consent ledger or revert prior acceptances as part of rollback.
+
+The pilot still verifies age, rights and reviewed sources, the separately
+approved egress policy and existing provider controls. The offer revision
+must match the published revision and is acknowledged separately from the
+privacy consent on the same MAX screen. Confirmed payment places a particular
+order. Real orders bind their rights and acceptance record to the source.
+Consent is checked before payment, job claim and Gemini egress. Revocation in
+«О сервисе» blocks new processing for photo and video on that basis; later
+reacceptance does not restart an old blocked video order. A signed late
+payment is still recorded and held for reconciliation. No real images are
+used by tests. A policy pin is a release
 control, not evidence that the underlying provider or legal conditions are met.
 
 Production uses the existing Robokassa merchant and public MAX bot without

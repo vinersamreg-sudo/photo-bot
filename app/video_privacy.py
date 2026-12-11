@@ -5,6 +5,8 @@ import json
 import re
 from datetime import datetime
 
+from app.pd_consent import OFFER_REVISION, load_consent
+
 
 REAL_TERMS_VERSION = "video-real-v1"
 SUBJECTS = {
@@ -39,15 +41,19 @@ def load_policy(settings):
         if len(raw) > 8192 or hashlib.sha256(raw).hexdigest() != expected:
             return None
         policy = json.loads(raw)
+        fields = _FIELDS if not (settings.app_env == "production" or settings.pd_consent_policy_sha256) else (
+            "revision", "offer_revision", "offer_notice", "recipient", "countries", "withdrawal_contact")
         if not isinstance(policy, dict) or any(
             not isinstance(policy.get(key), str) or not 1 <= len(policy[key].strip()) <= 1400
-            for key in _FIELDS
+            for key in fields
         ):
             return None
-        if sum(len(policy[key]) for key in ("recipient", "countries", "transfer_notice", "withdrawal_contact")) > 2500:
+        if sum(len(policy.get(key, "")) for key in ("recipient", "countries", "transfer_notice", "withdrawal_contact")
+               if isinstance(policy.get(key, ""), str)) > 2500:
             return None
         if settings.app_env == "production" and (
             policy.get("live_pilot_approved") is not True
+            or policy["offer_revision"] != OFFER_REVISION
             or not isinstance(policy.get("approval_reference"), str)
             or not policy["approval_reference"].strip()
         ):
@@ -75,9 +81,16 @@ def permits(settings, proof, digest=None):
             or proof.get("revision") != policy["revision"] or proof.get("offer_revision") != policy["offer_revision"]
             or proof.get("subject") not in policy["subjects"]):
         return False
+    unified = settings.app_env == "production" or bool(settings.pd_consent_policy_sha256)
+    if unified:
+        consent = load_consent(settings)
+        if (not consent or "gemini_video" not in consent["scopes"]
+                or type(proof.get("pd_acceptance_id")) is not int or proof["pd_acceptance_id"] <= 0):
+            return False
+    fields = ("buyer_adult_at", "rights_at") if unified else (
+        "buyer_adult_at", "rights_at", "processing_at", "transfer_at", "offer_at")
     try:
-        times = [datetime.fromisoformat(proof[name]) for name in
-                 ("buyer_adult_at", "rights_at", "processing_at", "transfer_at", "offer_at")]
+        times = [datetime.fromisoformat(proof[name]) for name in fields]
         if any(t.tzinfo is None for t in times) or times != sorted(times):
             return False
     except (KeyError, TypeError, ValueError):

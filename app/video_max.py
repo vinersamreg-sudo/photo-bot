@@ -10,6 +10,9 @@ from pathlib import Path
 from app.max_adapter import Button
 from app.max_ui_shell import parse_versioned_action
 from app.max_transport import MaxTransportError
+from app.pd_consent import (
+    OFFER_REVISION, OFFER_URL, accept_document, accepted, document_choices, load_consent, offer_accepted,
+)
 from app.video_orders import KINDS, MAX_INPUT_BYTES, TERMS_VERSION, VideoCheckoutUnavailable
 from app.video_privacy import REAL_TERMS_VERSION, SUBJECTS, load_policy, permits, pilot_owner
 from app.video_profiles import (AUDIO_LABELS, DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES,
@@ -72,7 +75,7 @@ class VideoFlow:
                 self.app.transport.send_message(actor, "Сначала пройдите шаги видеозаказа, затем загрузите фото.", ())
                 return True
             if current.screen == "video_source" and event.image_url:
-                if not self._source_step_allowed(current.context):
+                if not self._source_step_allowed(actor, current.context):
                     raise ValueError("Video consent missing or outdated")
                 if event.image_attachment_count > 1:
                     self.send(actor, "Пришлите одну фотографию.", (), "source", current.context)
@@ -142,53 +145,25 @@ class VideoFlow:
         elif action == "video:agree" and current_step == "video_agree" and not self.jobs.production:
             self._source_step(actor, dialog, {**context, "terms": TERMS_VERSION,
                                                "agreed": self.jobs.clock().isoformat()})
-        elif action == "video:real" and current_step == "video_agree":
-            policy = load_policy(self.app.settings)
-            if policy:
-                self.send(actor, "Заказ оформляет совершеннолетний. Если вам 18+, укажите, кто на фото. "
-                          "Возраст человека на фото может отличаться от вашего.",
-                          tuple(Button(SUBJECTS[s], "video:subject:" + s) for s in SUBJECTS if s in policy["subjects"]),
-                          "subject", {**context, "consent": {"policy_sha256": policy["sha256"],
-                                                             "revision": policy["revision"],
-                                                             "offer_revision": policy["offer_revision"]}})
         elif action.startswith("video:subject:") and current_step == "video_subject":
             policy = self._matching_policy(context)
             subject = action.rsplit(":", 1)[-1]
-            if policy and subject in policy["subjects"]:
-                rights = {"self_adult": "Подтвердите, что на фото только вы и вы вправе его использовать.",
-                          "other_adults": "Подтвердите основание для всех людей на фото. Исходник проверяется до оплаты.",
-                          "guardian": "Подтвердите, что вы законный представитель ребёнка и разрешаете использовать фото. "
-                                      "До обработки проверяются полномочия и права в отношении всех людей на фото."}[subject]
-                self.send(actor, rights,
-                          (Button("Подтверждаю право", "video:rights"),), "rights",
-                          self._record_consent({**context, "consent": {**context["consent"], "subject": subject}},
-                                               "buyer_adult_at"))
-        elif action == "video:rights" and current_step == "video_rights":
-            policy = self._matching_policy(context)
-            if policy:
-                self.send(actor, policy["processing_notice"],
-                          (Button("Согласен на обработку", "video:processing"),), "processing",
-                          self._record_consent(context, "rights_at"))
-        elif action == "video:processing" and current_step == "video_processing":
-            policy = self._matching_policy(context)
-            if policy:
-                self.send(actor, f"Передача в Gemini для создания одного видео.\n"
-                          f"Получатель: {policy['recipient']}\nСтраны: {policy['countries']}\n"
-                          f"{policy['transfer_notice']}\nОтзыв: {policy['withdrawal_contact']}",
-                          (Button("Разрешаю передачу", "video:transfer"),), "transfer",
-                          self._record_consent(context, "processing_at"))
-        elif action == "video:transfer" and current_step == "video_transfer":
-            policy = self._matching_policy(context)
-            if policy:
-                self.send(actor, f"Условия заказа: одно видео за {price_label()}.\n{policy['offer_notice']}",
-                          (Button("Принимаю условия заказа", "video:offer"),), "offer",
-                          self._record_consent(context, "transfer_at"))
-        elif action == "video:offer" and current_step == "video_offer":
-            stamped = self._record_consent(context, "offer_at")
-            self._source_step(actor, dialog, {**stamped, "terms": REAL_TERMS_VERSION,
-                                               "agreed": stamped["consent"]["offer_at"]})
+            if policy and policy["offer_revision"] == OFFER_REVISION and subject in policy["subjects"]:
+                # This one explicit choice attests both adult requester and rights for this source.
+                stamp = self.jobs.clock().isoformat()
+                context = {**context, "consent": {**context["consent"], "subject": subject,
+                                                "buyer_adult_at": stamp, "rights_at": stamp}}
+                self._unified_source(actor, dialog, context, load_consent(self.app.settings))
+        elif action.startswith("video:doc:") and current_step == "video_pd":
+            policy = load_consent(self.app.settings)
+            if (self._matching_policy(context) and policy and "gemini_video" in policy["scopes"]
+                    and accept_document(self.app.database, actor, policy,
+                                        action.removeprefix("video:doc:"), self.jobs.clock())):
+                self._unified_source(actor, dialog, context, policy)
+            else:
+                self.send(actor, "Редакция согласия изменилась. Откройте видеозаказ заново.", (), "error")
         elif action.startswith("video:work:") and current_step == "video_source":
-            if context.get("terms") != REAL_TERMS_VERSION or not self._source_step_allowed(context):
+            if context.get("terms") != REAL_TERMS_VERSION or not self._source_step_allowed(actor, context):
                 raise ValueError("Video consent missing or outdated")
             with self.app.database.read() as con:
                 row = con.execute("""SELECT v.original_path FROM gallery_versions v JOIN gallery_items i
@@ -226,8 +201,8 @@ class VideoFlow:
         elif action.startswith("video:revoke:") and current_step == "video_order":
             token = action.rsplit(":", 1)[-1]
             if self.jobs.revoke_transfer(dialog.user_id, token):
-                self.send(actor, "Согласие на передачу отозвано. Новая отправка в Gemini не начнётся. "
-                          "Если запрос уже начался, отзыв не отменяет его задним числом. "
+                self.send(actor, "Обработка по этому заказу остановлена, если отправка ещё не началась. "
+                          "Общее согласие можно отозвать отдельно в меню «О сервисе». "
                           "Если заказ оплачен, не платите повторно.",
                           (Button("Статус заказа", "video:status:" + token),), "order")
         return True
@@ -238,16 +213,35 @@ class VideoFlow:
             return None
         return policy
 
-    def _record_consent(self, context, event):
-        return {**context, "consent": {**context.get("consent", {}), event: self.jobs.clock().isoformat()}}
+    def _pd_acceptance(self, actor, policy):
+        with self.app.database.read() as connection:
+            return (accepted(connection, actor, policy, "gemini_video")
+                    if offer_accepted(connection, actor) else None)
 
-    def _source_step_allowed(self, context):
+    def _unified_source(self, actor, dialog, context, policy):
+        if not policy or "gemini_video" not in policy["scopes"]:
+            self.send(actor, "Условия видеозаказа сейчас недоступны.", (), "error")
+            return
+        acceptance_id = self._pd_acceptance(actor, policy)
+        if not acceptance_id:
+            text, buttons = document_choices(self.app.database, actor, policy, "gemini_video", "video:doc:")
+            self.send(actor, text, buttons, "pd", context)
+            return
+        self._source_step(actor, dialog, {**context, "terms": REAL_TERMS_VERSION,
+            "agreed": context["consent"]["rights_at"],
+            "consent": {**context["consent"], "pd_acceptance_id": acceptance_id}})
+
+    def _source_step_allowed(self, actor, context):
         if context.get("terms") == TERMS_VERSION:
             return not self.jobs.production and context.get("agreed") and "consent" not in context
-        return context.get("terms") == REAL_TERMS_VERSION and permits(self.app.settings, context.get("consent"))
+        proof = context.get("consent")
+        if context.get("terms") != REAL_TERMS_VERSION or not permits(self.app.settings, proof):
+            return False
+        acceptance_id = proof.get("pd_acceptance_id")
+        return bool(acceptance_id and self._pd_acceptance(actor, load_consent(self.app.settings)) == acceptance_id)
 
     def _source_step(self, actor, dialog, context):
-        if not dialog.user_id or context.get("kind") not in KINDS or not self._source_step_allowed(context):
+        if not dialog.user_id or context.get("kind") not in KINDS or not self._source_step_allowed(actor, context):
             self.send(actor, "Условия недоступны или изменились. Откройте видеозаказ заново.", (), "error")
             return
         if context["terms"] != REAL_TERMS_VERSION:
@@ -273,17 +267,22 @@ class VideoFlow:
                     actor, demo, f"Синтетический пример. Одно видео — {price_label()}.")
             except MaxTransportError:
                 LOG.info("Video demo temporarily unavailable")
-        if self.jobs.production:
-            notice = "Оживите свою, семейную или детскую фотографию. Заказ оформляет взрослый."
-            buttons = (Button("Выбрать, кто на фото", "video:real"),) if load_policy(self.app.settings) else ()
-        else:
+        policy = load_policy(self.app.settings)
+        unified = load_consent(self.app.settings)
+        opening = f"{title} · {price_label()}\n{PROFILES[profile].description}\n\n{desc}\n\n"
+        if policy and policy["offer_revision"] == OFFER_REVISION and unified and "gemini_video" in unified["scopes"]:
+            notice = ("Если вам 18+, выберите, кто на фото. Выбор подтверждает, что у вас есть право "
+                      "использовать этот снимок. Для чужих и детских фото проверим основания до оплаты.")
+            buttons = tuple(Button(SUBJECTS[s], "video:subject:" + s) for s in SUBJECTS if s in policy["subjects"])
+            self.send(actor, opening + notice, buttons, "subject", {"kind": kind, "profile": profile,
+                "consent": {"policy_sha256": policy["sha256"], "revision": policy["revision"],
+                            "offer_revision": policy["offer_revision"]}})
+        elif not self.jobs.production:
             buttons = (Button("Синтетическое фото", "video:agree"),)
-            notice = ("Для синтетического фото подтвердите выбор только если вам 18+, у вас есть права на исходник "
-                      "и вы разрешаете передать его Google для этого видео.")
-            if load_policy(self.app.settings):
-                buttons += (Button("Сценарий реального фото", "video:real"),)
-        self.send(actor, f"{title} · {price_label()}\n{PROFILES[profile].description}\n\n{desc}\n\n{notice}",
-                  buttons, "agree", {"kind": kind, "profile": profile})
+            self.send(actor, opening + "Для теста используйте только синтетическое фото.", buttons, "agree",
+                      {"kind": kind, "profile": profile})
+        else:
+            self.send(actor, "Условия видеозаказа сейчас недоступны.", (), "error")
 
     def _brief(self, actor, context, source):
         if context.get("terms") == REAL_TERMS_VERSION and not self.jobs.validate_real_source(source, context["consent"]):
@@ -311,7 +310,7 @@ class VideoFlow:
         s = self.app.settings
         profile = context.get("profile", DEFAULT_PROFILE)
         if not (s.video_provider_enabled and self.jobs.can_export(profile)
-                and self._source_step_allowed(context)):
+                    and self._source_step_allowed(actor, context)):
             self.send(actor, "Видеогенерация выключена. Оплата недоступна.", (), "error")
             return
         try:
@@ -332,7 +331,7 @@ class VideoFlow:
         check = Button("Проверить оплату и видео", "video:status:" + token)
         controls = (check,)
         if row["terms_version"] == REAL_TERMS_VERSION and not row["transfer_revoked_at"]:
-            controls += (Button("Отозвать согласие на передачу", "video:revoke:" + token),)
+            controls += (Button("Остановить обработку этого заказа", "video:revoke:" + token),)
         if not row["paid_at"]:
             if row["price_minor"] != PRICE_MINOR:
                 self.send(actor, f"Старый счёт больше не открывается. Если деньги списались, не платите повторно. "
@@ -347,8 +346,10 @@ class VideoFlow:
                               self.app.payments._public_origin() + "/p/" + token), *controls)
             summary = f'{PROFILES[row["profile"]].description} · {AUDIO_LABELS[row["audio_mode"]]}'
             if active:
+                if row["terms_version"] == REAL_TERMS_VERSION:
+                    buttons += (Button("Публичная оферта", OFFER_URL),)
                 self.send(actor, f"{summary}\nРазовая оплата, не подписка. "
-                          "После подтверждения видео запустится автоматически.", buttons, "order")
+                          "После подтверждения оплаты видео запустится автоматически.", buttons, "order")
             else:
                 message = "Ссылка недоступна. Если деньги списались, не платите повторно."
                 if row["source_purged_at"]:

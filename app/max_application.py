@@ -81,6 +81,10 @@ from app.max_ui_shell import (
     MaxUiShell, feedback_source_screen, parse_versioned_action, with_feedback_button,
 )
 from app.max_transport import MaxIncomingEvent, MaxTransportError
+from app.pd_consent import (
+    accept_document, accepted, document_choices, load_consent, offer_accepted,
+    photo_requires_consent, photo_scope, revoke,
+)
 from app.referrals import ReferralService
 from app.telemetry import TelemetryRecorder
 from app.work_gallery import GalleryPage, WorkGallery
@@ -1289,9 +1293,43 @@ class MaxApplication:
             )
 
     def _show_legal(self, user_id: str, dialog: MaxDialog, event_key: str) -> None:
-        self._send_view(user_id, legal_view())
+        self._send_view(user_id, self._with_pd_settings(user_id, legal_view()))
+
+    def _with_pd_settings(self, actor: str, view: View) -> View:
+        if not self._photo_access(actor)[0]:
+            return view
+        return View(view.text, (Button("Согласие на обработку ПДн", "pd:open"), *view.buttons))
+
+    def _photo_consent_current(self, actor: str) -> bool:
+        return self._photo_access(actor)[1]
+
+    def _photo_access(self, actor: str) -> tuple[bool, bool]:
+        with self.database.read() as connection:
+            if not photo_requires_consent(connection, self.settings, actor):
+                return False, True
+            return True, bool(offer_accepted(connection, actor) and
+                              accepted(connection, actor, load_consent(self.settings), photo_scope(self.settings)))
+
+    def _show_pd(self, actor: str, *, check_photo: bool = True) -> None:
+        policy = load_consent(self.settings)
+        controls = (Button("Отозвать согласие для фото и видео", "pd:revoke"),)
+        if not policy or (check_photo and photo_scope(self.settings) not in policy["scopes"]):
+            self._send_message(actor, "Обработка фото сейчас недоступна. Фото не отправлено на обработку.",
+                               (*controls, Button("← В главное меню", "menu")))
+            return
+        if self._photo_consent_current(actor):
+            buttons = (Button("Читать принятое согласие", policy["url"]), *controls)
+            text = "Согласие на обработку ПДн для фото и видео уже принято."
+        else:
+            text, buttons = document_choices(self.database, actor, policy, photo_scope(self.settings), "pd:doc:")
+            if not check_photo:
+                buttons += controls
+        self._send_message(actor, text, (*buttons, Button("← В главное меню", "menu")), screen="pd_consent")
 
     def _show_main(self, user_id: str, dialog: MaxDialog, event_key: str) -> None:
+        if self.settings.pd_photo_rollout and not self._photo_consent_current(user_id):
+            self._show_pd(user_id)
+            return
         account_id = self.adapter.ensure_account(user_id)
         balance = self.demo.commerce.balance(account_id).available
         originals = self.demo.commerce.entitlement_balance(account_id).available
@@ -1343,6 +1381,9 @@ class MaxApplication:
     def _show_upload(
         self, user_id: str, event_key: str, *, view: Optional[View] = None
     ) -> None:
+        if not self._photo_consent_current(user_id):
+            self._show_pd(user_id)
+            return
         account_id = self.adapter.ensure_account(user_id)
         if self.demo.commerce.balance(account_id).available <= 0:
             dialog = self.store.get(user_id)
@@ -1387,6 +1428,28 @@ class MaxApplication:
 
     def _callback(self, event: MaxIncomingEvent, dialog: MaxDialog) -> None:
         _revision, action = parse_versioned_action(event.callback_payload or "")
+        if action.startswith("pd:"):
+            if event.recipient_chat_type not in {None, "dialog"} or not self._photo_access(event.user_id)[0]:
+                return
+            actor = event.user_id
+            if action == "pd:open":
+                self._show_pd(actor, check_photo=False)
+            elif action == "pd:revoke":
+                revoke(self.database, actor, self.demo.clock())
+                self._send_message(actor, "Согласие для фото и видео отозвано. Новая отправка на обработку "
+                                   "не начнётся; уже начатая передача не отменяется задним числом.",
+                                   (Button("← В главное меню", "menu"),))
+            elif action.startswith("pd:doc:"):
+                screen = self.ui.current(actor)
+                if not screen or screen.screen != "pd_consent" or screen.chat_id not in {None, event.chat_id}:
+                    return
+                policy = load_consent(self.settings)
+                if (accept_document(self.database, actor, policy, action.removeprefix("pd:doc:"), self.demo.clock())
+                        and self._photo_consent_current(actor)):
+                    self._show_main(actor, dialog, event.event_key)
+                else:
+                    self._show_pd(actor)
+            return
         if action == "feedback:back":
             self._leave_feedback(event, dialog)
             return
@@ -1395,11 +1458,16 @@ class MaxApplication:
             return
         if action in {"start:details", "legal:details"}:
             self._show_navigation_view(
-                event, dialog, legal_details_view(), NAV_SETTINGS
+                event, dialog, self._with_pd_settings(event.user_id, legal_details_view()), NAV_SETTINGS
             )
             return
         if action == "legal:offer":
             self._mark_navigation(event, dialog, NAV_LEGAL_DETAIL)
+            if self._photo_access(event.user_id)[0]:
+                self._send_message(event.user_id, "Публичная оферта Ravuna для фото и видео.",
+                                   (Button("Читать оферту", "https://ravuna.ru/legal/offer.html"),
+                                    Button("← Назад", "settings")))
+                return
             self._send_message(
                 event.user_id,
                 "Условия использования\n\n"
@@ -1410,6 +1478,12 @@ class MaxApplication:
             return
         if action == "legal:privacy":
             self._mark_navigation(event, dialog, NAV_LEGAL_DETAIL)
+            if self._photo_access(event.user_id)[0]:
+                self._send_message(event.user_id, "Обработка данных в Ravuna.",
+                                   (Button("Читать политику", "https://ravuna.ru/legal/privacy.html"),
+                                    Button("Управлять согласием", "pd:open"),
+                                    Button("← Назад", "settings")))
+                return
             self._send_message(
                 event.user_id,
                 "Приватность\n\nФото используется для обработки и передаётся AI-провайдеру.",
@@ -1420,6 +1494,9 @@ class MaxApplication:
             self._show_main(event.user_id, dialog, event.event_key)
             return
         if action == "legal:accept_all":
+            if self._photo_access(event.user_id)[0]:
+                self._show_pd(event.user_id)
+                return
             self.store.accept_required_documents(event.user_id)
             self.adapter.record_consent(
                 event.user_id,
@@ -1429,7 +1506,7 @@ class MaxApplication:
             self._show_main(event.user_id, dialog, event.event_key)
             return
         if action == "legal:show":
-            self._send_view(event.user_id, settings_view())
+            self._send_view(event.user_id, self._with_pd_settings(event.user_id, settings_view()))
             return
         if action == "menu":
             self._show_main(event.user_id, dialog, event.event_key)
@@ -1445,7 +1522,7 @@ class MaxApplication:
         if action == "settings":
             if dialog.pending_action != NAV_SETTINGS:
                 self._show_navigation_view(
-                    event, dialog, settings_view(), NAV_SETTINGS
+                    event, dialog, self._with_pd_settings(event.user_id, settings_view()), NAV_SETTINGS
                 )
             return
         if action == "catalog:ideas":
@@ -1725,7 +1802,10 @@ class MaxApplication:
         ) else None
         user_id = dialog.user_id
         item_id = dialog.current_gallery_item_id
-        if session_id is None and self.store.legal_is_current(event.user_id):
+        unified, eligible = self._photo_access(event.user_id)
+        if not unified:
+            eligible = self.store.legal_is_current(event.user_id)
+        if session_id is None and eligible:
             stored = self.adapter.resume_demo(event.user_id)
             if stored is not None:
                 session_id = stored.session_id
@@ -1779,6 +1859,10 @@ class MaxApplication:
         event: MaxIncomingEvent,
         dialog: MaxDialog,
     ) -> None:
+        unified, eligible = self._photo_access(event.user_id)
+        if not eligible:
+            self._show_pd(event.user_id)
+            return
         image_urls = event.image_urls or ((event.image_url,) if event.image_url else ())
         if event.image_attachment_count > 2 or len(image_urls) > 2:
             self._send_message(
@@ -1827,7 +1911,8 @@ class MaxApplication:
                     raise StorageFailureError("Source image download failed") from exc
                 raise
             try:
-                session = self.adapter.start_demo_with_implicit_consent(
+                start = (self.adapter.start_demo if unified else self.adapter.start_demo_with_implicit_consent)
+                session = start(
                     event.user_id, destination
                 )
                 if len(image_urls) == 2:
@@ -2361,6 +2446,9 @@ class MaxApplication:
         correction: bool,
         repeat: bool = False,
     ) -> None:
+        if not self._photo_consent_current(event.user_id):
+            self._show_pd(event.user_id)
+            return
         dialog = self.store.get(event.user_id) or dialog
         if not dialog.session_id or not self._session_is_usable(dialog.session_id):
             raise DemoExpiredError("The current source image is no longer available")
