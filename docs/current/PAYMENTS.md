@@ -16,125 +16,61 @@
 ## Provider configuration
 
 Ravuna Video is for real photos, including family photos and photos of children.
-The buyer must be an adult. Where a child is depicted, the system requires the
-legal representative's consent and a separately verified basis for their authority.
-Synthetic inputs are used for automated tests, not as a product restriction.
-The closed production pilot is disabled by default and has no deployment GO.
-Its 199 ₽ invoice uses the shared invoice allocator, a separate video_jobs
-table and signed ResultURL; it never grants or consumes photo credits.
-The provider switch and budget default to off/zero. No production deployment
-or Google approval is implied. Interrupted generation/delivery is held for
-review; `python -m app.video_operator` can re-export an already received local
-MP4 without calling Gemini again, or
-record a refund already confirmed by the payment provider locally, without
-sending any refund request.
-The result has no Ravuna overlay; the exporter does not attempt to remove SynthID.
-Video can reuse only unlocked gallery originals, without consuming another right.
-The versioned profile selects duration, the receipt item, the expense reserve
-and export limits; all new orders cost 199 ₽, including both Ozon formats and
-Wildberries. Checkout, receipt and signed callback use the stored invoice
-amount. Legacy 149 ₽ sandbox invoices are not reopened or renewed; valid late
-callbacks are reconciled at their original amount without changing paid records.
-Default and Wildberries orders
-are 6 seconds at 720×1280 (9:16); Wildberries exports at 25 fps and at most
-50 MB. Ozon video covers use 8 seconds, no padding, and at most 20 MB.
-New MAX Ozon orders automatically use 900×1200 (3:4). Existing square
-(1080×1080) orders keep their stored profile.
-Gemini receives 720p vertical input parameters for all profiles; Ozon output
-is cropped and scaled locally. The source shot should keep the product centered
-and be intelligible without audio. New orders send one brief including
-optional audio preferences; Gemini chooses the sound when not specified.
-Existing orders keep their stored audio mode.
-`ffmpeg` and `ffprobe` on PATH are required for new checkouts; sounding results
-need audible AAC, and silent results have no audio track. At Standard Omni 1.2
-pricing, video output costs about $0.417 for 6s or $0.556 for 8s, before
-input/thinking. There is no separate published price for its embedded audio.
-The worker reserves $0.60 / $0.80 respectively, so an Ozon checkout
-needs a daily budget of at least $0.80.
-Video checkout reserves capacity atomically before issuing a 30-minute link.
-Paid queue holds and unexpired checkout holds carry across UTC midnight;
-the daily spending limit also applies at generation time. Sandbox permits a
-renewal; the live pilot never renews or issues a second invoice. A late signed
-ResultURL remains authoritative even after stopping the pilot. Sandbox double
-payments on renewed invoices are recorded without a second video entitlement.
-Unpaid source media and instructions are removed after the link expires plus
-24 hours, while the callback mapping remains. If the source is no longer
-available when a confirmed payment arrives, the order is held for support.
-The read-only private admin route `/video` lists order states, confirmed gross
-and refunds, metered expenses, operations without measured costs, and alerts.
-Problem notifications are sent only to the configured MAX owner;
-uncertain notification delivery remains visible in admin rather than being
-blindly re-sent. The video flow and delivery are restricted to the bot dialog.
-The bot reads the separately staged, rights-cleared demo MP4s from
-`data/video-demo`; Wildberries and the two Ozon formats use separate files.
-No demo assets are deployed by this draft. The future owner-only live check is
-one 199 ₽ purchase after a separate release GO; no live payment is authorized here.
+The buyer must have the necessary rights and legal grounds for the uploaded
+material, including any required authority or consent for other people. The
+customer's own consent is not evidence that they represent anyone else.
+Synthetic inputs are used for tests only. Standard orders do not need a
+pre-registered file digest or a subject questionnaire.
 
-Real-photo processing is off without an operator-reviewed private
-`data/video-transfer-policy.json` and matching `RAVUNA_VIDEO_REAL_PHOTO_POLICY_SHA256`.
-The policy supplies `revision`, `offer_revision`, `offer_notice`, `recipient`,
-`countries`, `withdrawal_contact` and
-`subjects` (`self_adult`, `other_adults`, `guardian`). Production additionally
-requires `live_pilot_approved: true` and a private `approval_reference` to the
-verified release record. Never use fixture policy text in production.
-For new real-photo orders, `reviewed_sources` maps the SHA-256 of the
-normalized private JPEG to its approved subject category, including
-`self_adult` when applicable. Obtain and preserve the underlying evidence
-separately. Do not infer the subject category or the buyer's age from upload.
-Derive the digest from the exact reviewed upload (or exact unlocked original)
-with `python -m app.video_operator source-digest <private-file>` on the same
-runtime. This reads locally and creates no copy or API request.
-Keep the reviewed policy text privately by version and hash, outside Git.
+Video is sold for 199 ₽ as a separate order, with up to 24 hours for execution
+and a full refund when it cannot be fulfilled. It never writes to the photo
+credit or original ledgers. The profile fixes duration, receipt, export and
+spend reserve. Default/Wildberries uses 6s at 720×1280 (9:16); Ozon uses 8s at
+900×1200 (3:4), at most 20 MB. Existing square orders retain their profile.
+The combined brief includes optional audio. Export uses FFmpeg/ffprobe and
+validates MP4 before delivery; it does not strip SynthID or add Ravuna marks.
 
-Production uses one consent for photo and video, accepted apart from the
-offer and reused for any scope in the accepted revision. Stage the reviewed
-private `data/pd-consent-policy.json` with `revision`, `document_sha256` (the
-SHA-256 of the approved immutable consent HTML) and `scopes`. Each scope maps
-to `{"name":"<verified recipient>","countries":["<ISO country>"]}`. Include the
-configured photo scope and `gemini_video` for the live pilot; `nanobanana`
-uses the `gemini_photo` scope. Serve and verify the versioned document at
-`/legal/personal-data-<revision>.html` before setting
-`RAVUNA_PDN_POLICY_SHA256` to the file hash. Keep the consent manifest unchanged
-unless the operative consent changes; archive the approved HTML and manifest
-by their hashes. No legacy acceptance is promoted to the new revision. Without
-the pin, the live video pilot is off; existing consent/withdrawal history is
-never treated as approval for a different version. Keep
-`RAVUNA_PDN_PHOTO_ROLLOUT=false` for the owner-only pilot so clients remain on
-their existing photo flow. Switch it on for the unified public photo rollout
-only once the approved public package is served.
+The sole sales audience control is `RAVUNA_VIDEO_ALLOWED_USER_IDS` or
+`RAVUNA_VIDEO_PUBLIC_ACCESS`. The two default closed. Sales, provider egress
+and audience are separate: stopping sales or removing a buyer does not
+discard late signed ResultURL, paid jobs, or results for that buyer.
+`RAVUNA_VIDEO_PROVIDER_ENABLED` is the hard stop for new provider submissions.
+Production only sends through the approved private mTLS Gemini gateway.
+The infrastructure photo and payment routes are unchanged.
 
-Preflight: verify that the published hashes match the manifest, that only the
-named owner sees video, and that photo orders still use the existing merchant
-and AI path. Keep the existing Gemini gateway approval, test-free live
-checkout, one-slot, and worker controls. Confirm the provider's age conditions
-for the audience (18+ requester, distinct from the age of a person in a photo).
-The regulator filings and provider paperwork are tracked separately; they are
-not runtime flags and do not replace the operator's release decision for
-actual transfer. Stop new video sales and submissions using the existing
-video flags; keep signed late-payment reconciliation. Do not remove the
-consent ledger or revert prior acceptances as part of rollback.
+Use one private `data/pd-consent-policy.json` with `revision`,
+`document_sha256` for the final immutable consent HTML, and `scopes` mapping
+each covered operation to verified `name` and ISO country list. Include
+`gemini_video` and the configured photo scope (`openai_photo` on VDSina).
+Publish the approved offer 1.5, policy and consent at
+`/legal/personal-data-<revision>.html` before pinning the manifest with
+`RAVUNA_PDN_POLICY_SHA256`. Keep `RAVUNA_PDN_PHOTO_ROLLOUT=false` for limited
+video access. The pin must be based on the verified recipients, countries
+and actual approved processing conditions; it does not substitute for them.
+The server stores the customer's existing consent event and offer version,
+rechecks before payment and egress, and blocks further processing after
+withdrawal. Later reacceptance does not revive a previously bound order.
+Use exact input SHA-256 only to detect changes after checkout.
 
-The pilot still verifies age, rights and reviewed sources, the separately
-approved egress policy and existing provider controls. The offer revision
-must match the published revision and is acknowledged separately from the
-privacy consent on the same MAX screen. Confirmed payment places a particular
-order. Real orders bind their rights and acceptance record to the source.
-Consent is checked before payment, job claim and Gemini egress. Revocation in
-«О сервисе» blocks new processing for photo and video on that basis; later
-reacceptance does not restart an old blocked video order. A signed late
-payment is still recorded and held for reconciliation. No real images are
-used by tests. A policy pin is a release
-control, not evidence that the underlying provider or legal conditions are met.
+Checkout reserves $0.60/$0.80 for 6s/8s before exposing its 30-minute link.
+Expired links may be renewed without losing the callback mapping. Cancellation
+closes an unpaid order; a signed late payment against it is recorded for
+refund review without generating. A renewed and original invoice can both
+return signed notices; record both payments for reconciliation, but queue
+only the first. Duplicate callbacks are idempotent. Do not retry an uncertain
+Gemini or MAX submission; recover an existing local MP4 or reconcile the
+order individually. Unknown spend counts at least the reserved value on
+the UTC submission day and does not freeze unrelated orders indefinitely.
+Unstarted paid orders over 24 hours go to review, never a new charge.
 
-Production uses the existing Robokassa merchant and public MAX bot without
-changing either mode or the photo owner/allowlist. The only pilot actor is
-`RAVUNA_VIDEO_PRODUCTION_OWNER_USER_ID`, which must be an existing MAX owner.
-The approved project key stays on the private mTLS Gemini Video gateway;
-production cannot fall back to a direct Google call. A unique durable slot limits the
-pilot to one invoice and at most one generation attempt across restarts. It is
-not reset after expiry, withdrawal, refund or an ambiguous provider response.
-The payment URL is a private bearer link; do not share it. A payment alone
-cannot change the job owner, source or delivery chat.
+`python -m app.video_operator` checks a video order, re-exports a confirmed
+local MP4 without calling Gemini, or records a provider-confirmed manual
+refund without submitting money movement. The private admin `/video` reports
+live orders, costs, refunds, and delivery or refund alerts. Results go to
+the original MAX buyer, not the operator. Sandbox never participates in
+live checkout, delivery or recovery media. Unpaid originals are removed
+after expiry plus 24 hours; paid results retain the configured 180-day
+period after delivery and unresolved obligations stay in the review queue.
 
 - Provider: Robokassa.
 - Production mode uses SHA-256.

@@ -1327,8 +1327,7 @@ class MaxApplication:
         self._send_message(actor, text, (*buttons, Button("← В главное меню", "menu")), screen="pd_consent")
 
     def _show_main(self, user_id: str, dialog: MaxDialog, event_key: str) -> None:
-        if (self.settings.pd_photo_rollout or
-                (self.video_flow and self.video_flow.jobs.production and self.video_flow.allowed(user_id))):
+        if self.settings.pd_photo_rollout:
             if not self._photo_consent_current(user_id):
                 self._show_pd(user_id)
                 return
@@ -1355,6 +1354,8 @@ class MaxApplication:
         view = self._main_view(balance, originals, payment_url, payment_status_action)
         if self.video_flow and self.video_flow.allowed(user_id):
             view = View(view.text, (Button("🎬 Создать видео", "video:menu"), *view.buttons))
+        elif self.video_flow and self.video_flow.jobs.production and self.video_flow.jobs.recent(account_id):
+            view = View(view.text, (Button("Мои заказы видео", "video:orders"), *view.buttons))
         if balance == 0:
             view = View(view.text, self._direct_payment_choices(
                 view.buttons, account_id, event_key, account_purchase=True,

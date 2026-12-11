@@ -302,8 +302,7 @@ class PaymentService:
         )
         self.video = None
         from app.video_orders import VideoOrders, video_environment
-        from app.video_privacy import load_policy
-        from app.pd_consent import load_consent, photo_scope
+        from app.pd_consent import video_consent
 
         environment = video_environment(settings, provider)
         if environment:
@@ -311,10 +310,9 @@ class PaymentService:
                 exists = connection.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='video_jobs'"
                 ).fetchone()
-            consent = load_consent(settings) if environment == "live" else None
             provision = (settings.video_enabled if environment == "sandbox"
-                         else settings.video_production_pilot and load_policy(settings) and consent
-                         and {"gemini_video", photo_scope(settings)} <= consent["scopes"].keys())
+                         else settings.video_enabled and video_consent(settings)
+                         and (settings.video_allowed_user_ids or settings.video_public_access))
             if provision or exists:
                 try:
                     self.video = VideoOrders(database, settings, provider, _next_provider_invoice_id, clock)

@@ -149,10 +149,14 @@ class AdminJournal:
         with self.database.read() as connection:
             if not self._video_schema(connection):
                 return None
-            pilot = "live_pilot_slot" in {column[1] for column in connection.execute("PRAGMA table_info(video_jobs)")}
-            live = bool(pilot and connection.execute("SELECT 1 FROM video_jobs WHERE live_pilot_slot=1").fetchone())
-            scope = "j.live_pilot_slot=1" if live else "1"
-            orders = dict(connection.execute(f"SELECT state, COUNT(*) FROM video_jobs j WHERE {scope} GROUP BY state"))
+            fields = {column[1] for column in connection.execute("PRAGMA table_info(video_jobs)")}
+            live_scope = ("j.environment='live'" if "environment" in fields else
+                          "j.live_pilot_slot=1" if "live_pilot_slot" in fields else "0")
+            live = bool(connection.execute(f"SELECT 1 FROM video_jobs j WHERE {live_scope}").fetchone())
+            scope = live_scope if live else f"NOT COALESCE({live_scope},0)"
+            state = ("CASE WHEN state='awaiting_payment' AND cancelled_at IS NOT NULL THEN 'cancelled' ELSE state END"
+                     if "cancelled_at" in fields else "state")
+            orders = dict(connection.execute(f"SELECT {state},COUNT(*) FROM video_jobs j WHERE {scope} GROUP BY {state}"))
             payments = dict(connection.execute(f"""SELECT
                 COUNT(*) AS payments,
                 COALESCE(SUM(j.price_minor),0) AS gross,
@@ -351,7 +355,7 @@ def render_video_summary(stats: dict[str, Any]) -> bytes:
                      for a in stats["alerts"])
     spend = f"{stats['metered'] // 1_000_000}.{stats['metered'] % 1_000_000:06d}"
     return _page("Видеозаказы", "<main class='shell'><a class='back' href='/'>← Журнал фото</a>"
-                 f"<h1>Видеозаказы · {'закрытый пилот' if stats.get('live') else 'песочница'}</h1>"
+                 f"<h1>Видеозаказы · {'боевые заказы' if stats.get('live') else 'песочница'}</h1>"
                  f"<p>Тариф новых заказов: {price_label()} за видео.</p>"
                  f"<p>Заказов: {sum(stats['orders'].values())}; подтверждённых оплат: {stats['payments']}. "
                  f"Валовая выручка: {rub(stats['gross'])}; возвраты: {rub(stats['refunds'])}; "

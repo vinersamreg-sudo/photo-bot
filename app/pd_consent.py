@@ -17,7 +17,7 @@ _SCHEMA = """CREATE TABLE IF NOT EXISTS pd_consent_events (
 
 
 def load_consent(settings):
-    """Pinned private manifest, independent of the pilot's egress authorization."""
+    """Pinned manifest of the approved document and covered processing scopes."""
     expected = settings.pd_consent_policy_sha256
     if not _DIGEST.fullmatch(expected):
         return None
@@ -114,12 +114,14 @@ def latest(connection, actor):
 
 
 def photo_requires_consent(connection, settings, actor):
-    # Pilot activation must not put every existing photo customer through a new
-    # screen. Previously recorded acceptance/withdrawal still applies on rollback.
-    return bool(settings.pd_photo_rollout or
-                (settings.pd_consent_policy_sha256 and settings.video_enabled and settings.video_production_pilot
-                 and actor == settings.video_production_owner_user_id)
-                or latest(connection, actor))
+    return bool(settings.pd_photo_rollout or latest(connection, actor))
+
+
+def video_consent(settings):
+    policy = load_consent(settings)
+    if policy and {"gemini_video", photo_scope(settings)} <= policy["scopes"].keys():
+        return policy
+    return None
 
 
 def accepted(connection, actor, policy, scope):
