@@ -18,7 +18,7 @@ from app.database import Database
 from app.max_transport import MaxApiClient, MaxTransportError
 from app.payment_webhook import PaymentWebhookServer
 from app.payments import build_payment_service
-from app.pd_consent import OFFER_REVISION, accept_offer, accepted, load_consent, record, revoke
+from app.pd_consent import OFFER_REVISION, accept_offer, accepted, load_consent, parse_consent_manifest, record, revoke
 from app.video_export import VideoExportError
 from app.video_orders import ALERTS, CHECKOUTS, KINDS, SCHEMA, VideoCheckoutUnavailable
 from app.video_profiles import DEFAULT_PROFILE, PROFILE_CHOICES, PROFILES, generation_prompt, validate_audio
@@ -64,17 +64,19 @@ class VideoPilotTests(unittest.TestCase):
         sig = hashlib.sha256(f"{amount}:{invoice}:fixture-two:Shp_order={token}".encode()).hexdigest()
         return {"InvId": str(invoice), "OutSum": amount, "Shp_order": token, "SignatureValue": sig}
 
-    def live_settings(self, *, approved=True):
+    def live_settings(self, *, approved=True, global_scope=False):
+        geography = {"geography": "global"} if global_scope else {"countries": ["DE"]}
         data = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {
-            "gemini_video": {"name": "Fixture", "countries": ["DE"]},
-            "gemini_photo": {"name": "Fixture", "countries": ["DE"]},
-            "openai_photo": {"name": "Fixture", "countries": ["DE"]},
+            "gemini_video": {"name": "Fixture", **geography},
+            "gemini_photo": {"name": "Fixture", **geography},
+            "openai_photo": {"name": "Fixture", **geography},
         }}).encode()
         (self.settings.data_dir / "pd-consent-policy.json").write_bytes(data)
+        stamp = hashlib.sha256(data).hexdigest()
         return replace(self.settings, app_env="production", robokassa_mode="production",
                        robokassa_production_approved=True, video_allowed_user_ids=("test-owner",),
                        max_owner_user_ids=("test-owner", "other-owner"),
-                       pd_consent_policy_sha256=hashlib.sha256(data).hexdigest() if approved else "",
+                       pd_consent_policy_sha256=stamp if approved else "",
                        video_gateway_approved=True, ai_gateway_url="https://127.0.0.1",
                        ai_gateway_ca="fixture-ca", ai_gateway_cert="fixture-cert", ai_gateway_key="fixture-key",
                        max_single_screen_ui_enabled=True, max_poll_observe_only=False,
@@ -186,6 +188,24 @@ class VideoPilotTests(unittest.TestCase):
         service = build_payment_service(self.live_settings(approved=False), Database(self.base / "fresh.sqlite3"))
         self.addCleanup(service.provider.close)
         self.assertIsNone(service.video)
+
+    def test_valid_global_manifest_does_not_start_unpinned_video_sales_or_egress(self):
+        live = self.live_settings(global_scope=True)
+        self.jobs = self.live_service(live).video
+        row = self.order(transfer_consent=self.proof(live))
+        self.assertEqual(self.jobs.accept(self.signed(row)), (200, f"OK{row['invoice_id']}"))
+        raw = (self.settings.data_dir / "pd-consent-policy.json").read_bytes()
+        self.assertIsNotNone(parse_consent_manifest(raw))
+        for missing_or_stale in ("", "b" * 64):
+            unapproved = replace(live, pd_consent_policy_sha256=missing_or_stale)
+            self.assertIsNone(load_consent(unapproved))
+            blocked = self.live_service(unapproved).video
+            self.assertFalse(blocked.sales_allowed("test-owner"))
+            self.assertFalse(blocked.transfer_allowed(row))
+            provider = Mock()
+            blocked.generate_one(provider)
+            provider.generate.assert_not_called()
+        self.assertEqual(blocked.row(invoice=row["invoice_id"])["reason"], "transfer_blocked")
 
     def test_global_withdrawal_blocks_egress_and_reacceptance_does_not_restart_old_order(self):
         live = self.live_settings()

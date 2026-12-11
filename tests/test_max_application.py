@@ -25,6 +25,7 @@ from app.domain import (
     DailyBudgetError,
     DeliveryError,
     ImageTooLargeError,
+    InvalidInputError,
     PolicyRejectedError,
     ProviderInvalidRequestError,
     ProviderQuotaError,
@@ -159,8 +160,8 @@ class MaxApplicationTests(TestCase):
     def test_one_consent_for_photo_and_video_preserves_order_rights_and_withdrawal(self):
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         consent = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {
-            "gemini_video": {"name": "Fixture", "countries": ["DE"]},
-            "gemini_photo": {"name": "Fixture", "countries": ["DE"]},
+            "gemini_video": {"name": "Fixture", "geography": "global"},
+            "gemini_photo": {"name": "Fixture", "geography": "global"},
         }}).encode()
         (self.settings.data_dir / "pd-consent-policy.json").write_bytes(consent)
         stamp = hashlib.sha256(consent).hexdigest()
@@ -206,6 +207,11 @@ class MaxApplicationTests(TestCase):
         proof = json.loads(order["transfer_consent"])
         self.assertEqual(set(proof), {"offer_revision", "pd_acceptance_id"})
         self.assertTrue(payment.video.transfer_allowed(order))
+        self.app.settings = self.demo.settings = replace(self.settings, pd_consent_policy_sha256="")
+        self.assertFalse(self.app._photo_consent_current("u1"))
+        with self.assertRaises(InvalidInputError):
+            self.app.adapter._require_consent("u1")
+        self.app.settings = self.demo.settings = self.settings
         self.callback("video:cancel:" + order["token"])
         self.callback("video:menu")
         self.callback("video:kind:archive")
