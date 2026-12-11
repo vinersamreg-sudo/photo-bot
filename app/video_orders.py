@@ -30,6 +30,7 @@ PAYMENT_WINDOW = timedelta(minutes=30)
 UNPAID_MEDIA_GRACE = timedelta(hours=24)
 FULFILLMENT_LIMIT = timedelta(hours=24)
 KINDS = {
+    "general": ("✨ Создать видео из фотографии", "Опишите, как оживить ваш снимок."),
     "archive": ("Оживление архивных фото", "Естественное моргание и мягкая улыбка без изменения лица."),
     "together": ("Оживление совместных фото", "Мягкая улыбка и естественное движение рядом."),
     "card": ("Персональные видеооткрытки", "Праздничная сцена с мягким светом и снегом."),
@@ -236,13 +237,18 @@ class VideoOrders:
     def new_source(self):
         return self._file(uuid4().hex, ".upload")
 
-    def save_source(self, source: Path) -> str:
+    def save_source(self, source: Path, *, source_key: str | None = None) -> str:
         if not source.resolve().is_relative_to(self.settings.data_dir.resolve()):
             raise ValueError("Video source is unavailable")
         clean = normalized_source(source)
-        key = uuid4().hex
-        with self._file(key, ".jpg").open("xb") as file:
-            file.write(clean)
+        key = source_key or uuid4().hex
+        path = self._file(key, ".jpg")
+        try:
+            with path.open("xb") as file:
+                file.write(clean)
+        except FileExistsError:
+            if source_key is None or not path.is_file() or path.read_bytes() != clean:
+                raise ValueError("Video source changed on retry") from None
         return key
 
     def create(self, user_id, kind, prompt, source_key, *, agreed_at,

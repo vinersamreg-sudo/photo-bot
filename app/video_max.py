@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
 from pathlib import Path
+
+from PIL import Image
 
 from app.max_adapter import Button
 from app.max_ui_shell import parse_versioned_action
@@ -20,8 +23,11 @@ from app.video_provider import GeminiOmni, RemoteGeminiOmni
 LOG = logging.getLogger(__name__)
 BACK = Button("← В главное меню", "nav:back:main")
 RETIRED_SCREENS = {"video_subject", "video_agree", "video_profile", "video_audio", "video_voice"}
-DEMO_NAME = {"archive": "archive", "together": "couple", "card": "new-year",
+DEMO_NAME = {"general": "archive", "archive": "archive", "together": "couple", "card": "new-year",
              "shoot": "photoshoot", "wb": "wildberries", "ozon": "ozon", "ad": "coffee"}
+VIDEO_INTAKE = ("Прикрепите фотографию и напишите, что хотите увидеть в видео. "
+                "Фотографию и описание можно отправить одним сообщением или отдельно.")
+BRIEF_TOO_LONG = "Сократите описание до 400 символов."
 VIDEO_BRIEF = (
     "🎬 Опишите желаемое видео\n\n"
     "Расскажите, что должно происходить в видео.\n"
@@ -63,7 +69,12 @@ class VideoFlow:
                 return True
             return is_video_action
         if current and current.screen.startswith("video_") and current.chat_id != event.chat_id:
-            return is_video_action
+            if not (event.chat_id is None and event.recipient_chat_type == "dialog"
+                    and current.chat_id == dialog.chat_id):
+                if event.event_type == "message_created":
+                    self.app.transport.send_message(actor, "Продолжите заказ в личном диалоге, где вы выбрали видео.", ())
+                    return True
+                return is_video_action
         try:
             if (event.event_type == "bot_started" and not event.start_payload and current
                     and current.chat_id == event.chat_id and current.screen.startswith("video_")):
@@ -75,41 +86,25 @@ class VideoFlow:
             if event.event_type != "message_created" or not current:
                 return False
             text = (event.text or "").strip()
-            if text.casefold() in {"/start", "старт"}:
+            has_attachment = bool(event.image_url or event.image_attachment_count)
+            if not has_attachment and text.casefold() in {"/start", "старт"}:
                 return False
             if current.screen in RETIRED_SCREENS:
                 self._restart(actor)
                 return True
-            if event.image_url and current.screen.startswith("video_") and current.screen != "video_source":
-                self.app.transport.send_message(actor, "Сначала пройдите шаги видеозаказа, затем загрузите фото.", ())
-                return True
-            if current.screen == "video_source" and event.image_url:
-                if not self._source_step_allowed(actor, current.context):
-                    raise ValueError("Video consent missing or outdated")
-                if event.image_attachment_count > 1:
-                    self.send(actor, "Пришлите одну фотографию.", (), "source", current.context)
-                    return True
-                photo = self.jobs.new_source()
-                try:
-                    self.app.transport.download_image(event.image_url, photo, MAX_INPUT_BYTES)
-                    key = self.jobs.save_source(photo)
-                finally:
-                    if not photo.is_symlink():
-                        photo.unlink(missing_ok=True)
-                self._brief(actor, current.context, key)
-                return True
-            if current.screen == "video_brief" and text:
-                self._checkout(actor, dialog, current.context, text)
-                return True
             if current.screen in {"video_source", "video_brief"}:
-                hint = ("Прикрепите одно фото или выберите работу кнопкой."
-                        if current.screen == "video_source" else "Напишите, что должно происходить в видео.")
-                self.app.transport.send_message(actor, hint, ())
+                self._receive_inputs(actor, dialog, current.context, event, text)
                 return True
             if current.screen.startswith("video_"):
-                return True  # Never treat text from a retired video screen as a photo edit.
+                hint = {
+                    "video_pd": "Примите оферту и согласие кнопками выше, затем отправьте фото и описание.",
+                    "video_order": "Заказ уже оформлен. Если ссылки не видно, откройте «Мои заказы видео».",
+                }.get(current.screen, "Чтобы создать видео, выберите направление в меню «Создать видео».")
+                self.app.transport.send_message(actor, hint, ())
+                return True
         except (ValueError, OSError):
-            self.send(actor, "Не удалось подготовить видео. Проверьте фото или выберите другое.", (), "error")
+            self.send(actor, "Не удалось подготовить видео. Выберите направление и попробуйте ещё раз.",
+                      (Button("К сценариям", "video:menu"),), "error")
             return True
         return False
 
@@ -153,7 +148,7 @@ class VideoFlow:
                     (action.rsplit(":", 1)[-1], dialog.user_id)).fetchone()
             if not row or not row[0]:
                 raise ValueError("Gallery work unavailable")
-            self._brief(actor, context, self.jobs.save_source(Path(row[0])))
+            self._continue_intake(actor, dialog, {**context, "source": self.jobs.save_source(Path(row[0]))})
         elif action.startswith("video:renew:") and current_step == "video_order":
             token = action.rsplit(":", 1)[-1]
             row = self.jobs.owned(dialog.user_id, token)
@@ -219,18 +214,21 @@ class VideoFlow:
         if context.get("terms") == TERMS_VERSION:
             return not self.jobs.production and context.get("agreed") and "consent" not in context
         proof = context.get("consent")
-        if context.get("terms") != REAL_TERMS_VERSION or not self._matching_policy(context):
+        policy = self._matching_policy(context)
+        if context.get("terms") != REAL_TERMS_VERSION or not isinstance(proof, dict) or not policy:
             return False
         acceptance_id = proof.get("pd_acceptance_id")
-        return bool(acceptance_id and self._pd_acceptance(actor, self._matching_policy(context)) == acceptance_id)
+        return bool(acceptance_id and self._pd_acceptance(actor, policy) == acceptance_id)
 
-    def _source_step(self, actor, dialog, context):
+    def _source_step(self, actor, dialog, context, *, notice=""):
         if not dialog.user_id or context.get("kind") not in KINDS or not self._source_step_allowed(actor, context):
-            self.send(actor, "Условия недоступны или изменились. Откройте видеозаказ заново.", (), "error")
+            self.send(actor, "Условия видеозаказа недоступны или изменились.",
+                      (Button("К сценариям", "video:menu"),), "error")
             return
-        opening = context.get("opening", "")
+        opening = notice + "\n\n" if notice else context.get("opening", "")
         if context["terms"] != REAL_TERMS_VERSION:
-            self.send(actor, opening + "Прикрепите одно синтетическое изображение.", (), "source", context)
+            self.send(actor, opening + VIDEO_INTAKE + "\nВ тестовом режиме используйте синтетическое изображение.",
+                      (), "source", context)
             return
         with self.app.database.read() as con:
             choices = con.execute("""SELECT v.id,i.title FROM gallery_versions v JOIN gallery_items i
@@ -238,7 +236,7 @@ class VideoFlow:
                 AND v.unlock_status='unlocked' AND v.original_path IS NOT NULL
                 ORDER BY v.created_at DESC LIMIT 5""", (dialog.user_id,)).fetchall()
         buttons = tuple(Button((row["title"] or "Работа")[:45], "video:work:" + row["id"]) for row in choices)
-        upload = "Прикрепите одно фото, на использование которого у вас есть необходимые права и согласия."
+        upload = VIDEO_INTAKE + "\nИспользуйте фото, на которое у вас есть необходимые права и согласия."
         if choices:
             upload += " Можно выбрать работу с открытым оригиналом."
         self.send(actor, opening + upload, buttons, "source", context)
@@ -252,7 +250,7 @@ class VideoFlow:
                 and demo.resolve().parent == media_root.resolve()):
             try:
                 self.app.transport.send_video_file_once(
-                    actor, demo, f"Синтетический пример. Одно видео — {price_label()}.")
+                    actor, demo, f"Пример видео, созданного ИИ. Одно видео — {price_label()}.")
             except MaxTransportError:
                 LOG.info("Video demo temporarily unavailable")
         unified = video_consent(self.app.settings) if self.jobs.production else None
@@ -267,18 +265,63 @@ class VideoFlow:
         else:
             self.send(actor, "Условия видеозаказа сейчас недоступны.", (), "error")
 
-    def _brief(self, actor, context, source):
-        self.send(actor, VIDEO_BRIEF, (), "brief", {**context, "source": source})
+    def _receive_inputs(self, actor, dialog, context, event, text):
+        if not self._source_step_allowed(actor, context):
+            self.send(actor, "Согласие изменилось или отозвано. Фото не отправлено на обработку.",
+                      (Button("К сценариям", "video:menu"),), "error")
+            return
+        context = dict(context)
+        notice = ""
+        if text:
+            if len(text) > 400:
+                context.pop("brief", None)
+                notice = BRIEF_TOO_LONG
+            else:
+                context["brief"] = text
+        if event.image_url or event.image_attachment_count:
+            # Never bill for a previous photo if the user's replacement was invalid.
+            context.pop("source", None)
+            if event.image_attachment_count > 1:
+                self._continue_intake(actor, dialog, context, "Пришлите одну фотографию.")
+                return
+            if not event.image_url:
+                self._continue_intake(actor, dialog, context, "Фото не удалось получить. Прикрепите его заново.")
+                return
+            photo = self.jobs.new_source()
+            try:
+                self.app.transport.download_image(event.image_url, photo, MAX_INPUT_BYTES)
+                # The same MAX event must not reserve a second invoice on a delivery retry.
+                source_key = hashlib.sha256(f"ravuna-video-source:{actor}:{event.event_key}".encode()).hexdigest()[:32]
+                context["source"] = self.jobs.save_source(photo, source_key=source_key)
+            except (MaxTransportError, OSError, ValueError, Image.DecompressionBombError):
+                self._continue_intake(actor, dialog, context, "Не удалось открыть фото. Пришлите JPG, PNG или WebP до 8 МБ.")
+                return
+            finally:
+                if not photo.is_symlink():
+                    photo.unlink(missing_ok=True)
+        self._continue_intake(actor, dialog, context, notice)
+
+    def _continue_intake(self, actor, dialog, context, notice=""):
+        if context.get("source"):
+            if not notice and context.get("brief"):
+                self._checkout(actor, dialog, context, context["brief"])
+            else:
+                self.send(actor, (notice + "\n\n" if notice else "") + VIDEO_BRIEF, (), "brief", context)
+        else:
+            if context.get("brief"):
+                notice = (notice + " " if notice else "") + "Описание сохранено. Прикрепите фотографию."
+            self._source_step(actor, dialog, context, notice=notice)
 
     def _checkout(self, actor, dialog, context, prompt):
-        if not prompt.strip() or len(prompt) > 400:
-            self.send(actor, "Сократите описание до 400 символов.\n\n" + VIDEO_BRIEF, (), "brief", context)
-            return
         s = self.app.settings
         profile = context.get("profile", DEFAULT_PROFILE)
-        if not (s.video_provider_enabled and self.jobs.can_export(profile)
-                    and self._source_step_allowed(actor, context)):
-            self.send(actor, "Видеогенерация выключена. Оплата недоступна.", (), "error")
+        if not self._source_step_allowed(actor, context):
+            self.send(actor, "Согласие изменилось или отозвано. Оплата не открыта.",
+                      (Button("К сценариям", "video:menu"),), "error")
+            return
+        if not (s.video_provider_enabled and self.jobs.can_export(profile)):
+            self.send(actor, "Видеогенерация сейчас недоступна. Оплата не открыта. Попробуйте позже.",
+                      (), "brief", context)
             return
         try:
             row = self.jobs.create(dialog.user_id, context["kind"], prompt, context["source"],
@@ -286,6 +329,10 @@ class VideoFlow:
                                    transfer_consent=context.get("consent"))
         except VideoCheckoutUnavailable:
             self.send(actor, "Сейчас нет свободного бюджета на новое видео. Оплата не открыта.", (), "brief", context)
+            return
+        except (ValueError, OSError):
+            self._continue_intake(actor, dialog, {**context, "source": None},
+                                  "Не удалось подготовить заказ. Прикрепите фото заново.")
             return
         self._present_order(actor, row)
 
