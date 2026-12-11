@@ -325,6 +325,7 @@ class DemoService:
         repeat: bool = False,
         delivery_override: Optional[DeliverPreview] = None,
         parent_version_id: Optional[str] = None,
+        before_provider: Optional[Callable[[], None]] = None,
     ) -> DemoGenerationResult:
         clean_prompt = prompt.strip()
         if not clean_prompt or len(clean_prompt) > self.settings.max_prompt_length:
@@ -679,6 +680,8 @@ class DemoService:
         )
         try:
             with self._global_semaphore:
+                if before_provider is not None:
+                    before_provider()
                 if context_plan.request is not None:
                     provider_result = self.provider.edit_with_context(
                         source_path, provider_prompt, context_plan.request

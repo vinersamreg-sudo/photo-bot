@@ -18,6 +18,7 @@ from app.database import Database
 from app.max_transport import MaxApiClient, MaxTransportError
 from app.payment_webhook import PaymentWebhookServer
 from app.payments import build_payment_service
+from app.pd_consent import OFFER_REVISION, accept_offer, accepted, load_consent, record, revoke
 from app.video_export import VideoExportError
 from app.video_orders import ALERTS, CHECKOUTS, KINDS, SCHEMA, VideoCheckoutUnavailable, normalized_source
 from app.video_privacy import REAL_TERMS_VERSION
@@ -65,10 +66,11 @@ class VideoPilotTests(unittest.TestCase):
         return {"InvId": str(invoice), "OutSum": amount, "Shp_order": token, "SignatureValue": sig}
 
     def real_policy(self, reviewed=None, subject="self_adult", live=False):
+        offer_revision = OFFER_REVISION if live else "fixture-offer-v1"
         policy = json.dumps({"revision": "fixture-v1", "recipient": "Fixture provider",
                              "countries": "Fixture region", "processing_notice": "Fixture processing",
                              "transfer_notice": "Fixture transfer", "withdrawal_contact": "Fixture contact",
-                             "offer_revision": "fixture-offer-v1", "offer_notice": "Fixture offer",
+                             "offer_revision": offer_revision, "offer_notice": "Fixture offer",
                              "subjects": [subject], "reviewed_sources": reviewed or {},
                              "live_pilot_approved": live, "approval_reference": "test fixture"}).encode()
         (self.settings.data_dir / "video-transfer-policy.json").write_bytes(policy)
@@ -76,9 +78,23 @@ class VideoPilotTests(unittest.TestCase):
         self.jobs.settings = replace(self.settings, video_real_photo_policy_sha256=digest,
                                      max_owner_user_ids=("test-owner",))
         stamp = self.now.isoformat()
-        return {"revision": "fixture-v1", "policy_sha256": digest, "subject": subject,
+        proof = {"revision": "fixture-v1", "policy_sha256": digest, "subject": subject,
                 "buyer_adult_at": stamp, "rights_at": stamp, "processing_at": stamp, "transfer_at": stamp,
-                "offer_revision": "fixture-offer-v1", "offer_at": stamp}
+                "offer_revision": offer_revision, "offer_at": stamp}
+        if live:
+            data = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {
+                "gemini_video": {"name": "Fixture", "countries": ["DE"]},
+                "gemini_photo": {"name": "Fixture", "countries": ["DE"]},
+                "openai_photo": {"name": "Fixture", "countries": ["DE"]},
+            }}).encode()
+            (self.settings.data_dir / "pd-consent-policy.json").write_bytes(data)
+            self.jobs.settings = replace(self.jobs.settings, pd_consent_policy_sha256=hashlib.sha256(data).hexdigest())
+            unified = load_consent(self.jobs.settings)
+            record(self.db, "test-owner", unified, unified["sha256"], self.now)
+            accept_offer(self.db, "test-owner", offer_revision, self.now)
+            with self.db.read() as con:
+                proof["pd_acceptance_id"] = accepted(con, "test-owner", unified, "gemini_video")
+        return proof
 
     def live_settings(self):
         return replace(self.jobs.settings, app_env="production", robokassa_mode="production",
@@ -186,6 +202,23 @@ class VideoPilotTests(unittest.TestCase):
         service = build_payment_service(self.live_settings(), Database(self.base / "fresh.sqlite3"))
         self.addCleanup(service.provider.close)
         self.assertIsNone(service.video)
+
+    def test_global_withdrawal_blocks_egress_and_reacceptance_does_not_restart_old_order(self):
+        proof = self.real_policy(live=True)
+        live = self.live_settings()
+        self.jobs = self.live_service(live).video
+        row = self.order(transfer_consent=proof)
+        self.assertEqual(self.jobs.accept(self.signed(row)), (200, f"OK{row['invoice_id']}"))
+        with self.db.read() as con:
+            self.assertEqual(accepted(con, "test-owner", load_consent(live), "openai_photo"),
+                             proof["pd_acceptance_id"])
+        revoke(self.db, "test-owner", self.now)
+        policy = load_consent(live)
+        self.assertTrue(record(self.db, "test-owner", policy, policy["sha256"], self.now))
+        provider = Mock()
+        self.jobs.generate_one(provider)
+        provider.generate.assert_not_called()
+        self.assertEqual(self.jobs.row(invoice=row["invoice_id"])["state"], "review")
 
     def test_real_photo_checkout_requires_all_consents_and_reviewed_guardian_source(self):
         # No real image: exercise the real-photo path with a synthetic fixture.

@@ -10,6 +10,7 @@ from app.database import Database
 from app.commerce import SMALL_PACKAGE, MEDIUM_PACKAGE, LARGE_PACKAGE, continuation_package
 from app.demo_service import DeliverPreview, DemoService, iso, utc_now
 from app.domain import DemoGenerationResult, DemoSessionInfo, InvalidInputError
+from app.pd_consent import accepted, load_consent, offer_accepted, photo_requires_consent, photo_scope
 from app.scenarios import SCENARIOS
 
 
@@ -482,7 +483,13 @@ class MaxDemoAdapter:
         return self.service.ensure_user(self.platform, platform_user_id)
 
     def _require_consent(self, platform_user_id: str) -> None:
+        settings = self.service.settings
         with self.database.read() as connection:
+            if photo_requires_consent(connection, settings, platform_user_id):
+                if (offer_accepted(connection, platform_user_id) and
+                        accepted(connection, platform_user_id, load_consent(settings), photo_scope(settings))):
+                    return
+                raise InvalidInputError("Current photo processing consent is required")
             consent = connection.execute(
                 """SELECT * FROM legal_consents WHERE platform=? AND platform_user_id=?
                    AND offer_accepted=1 AND personal_data_accepted=1
@@ -575,6 +582,7 @@ class MaxDemoAdapter:
             repeat=repeat,
             delivery_override=delivery_override or deliver,
             parent_version_id=parent_version_id,
+            before_provider=lambda: self._require_consent(platform_user_id),
         )
 
     def delete(self, session_id: str) -> None:

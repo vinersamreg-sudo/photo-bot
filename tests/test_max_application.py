@@ -155,14 +155,20 @@ class FakeMaxTransport:
 
 
 class MaxApplicationTests(TestCase):
-    def test_video_real_photo_requires_separate_consents_before_upload_and_checkout(self):
+    def test_one_consent_for_photo_and_video_preserves_order_rights_and_withdrawal(self):
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         policy = json.dumps({"revision": "fixture", "recipient": "Fixture provider", "countries": "Fixture region",
                              "processing_notice": "Fixture processing", "transfer_notice": "Fixture transfer",
-                             "offer_revision": "fixture-offer-v1", "offer_notice": "Fixture offer",
+                             "offer_revision": "1.5", "offer_notice": "Fixture offer",
                              "withdrawal_contact": "Fixture contact", "subjects": ["self_adult"],
                              "live_pilot_approved": True, "approval_reference": "fixture"}).encode()
         (self.settings.data_dir / "video-transfer-policy.json").write_bytes(policy)
+        consent = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {
+            "gemini_video": {"name": "Fixture", "countries": ["DE"]},
+            "gemini_photo": {"name": "Fixture", "countries": ["DE"]},
+        }}).encode()
+        (self.settings.data_dir / "pd-consent-policy.json").write_bytes(consent)
+        stamp = hashlib.sha256(consent).hexdigest()
         self.settings = replace(
             self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
             app_env="production", robokassa_mode="production", robokassa_production_approved=True,
@@ -171,7 +177,9 @@ class MaxApplicationTests(TestCase):
             video_gateway_approved=True, ai_gateway_url="https://127.0.0.1",
             ai_gateway_ca="fixture-ca", ai_gateway_cert="fixture-cert", ai_gateway_key="fixture-key",
             video_real_photo_policy_sha256=hashlib.sha256(policy).hexdigest(),
+            pd_consent_policy_sha256=stamp,
         )
+        self.demo.settings = self.settings
         self.app, payment = self.paid_application()
         export_check = patch("app.video_orders.export_available", return_value=True)
         export_check.start()
@@ -180,20 +188,25 @@ class MaxApplicationTests(TestCase):
         self.callback("video:menu")
         self.callback("video:kind:archive")
         self.assertFalse(self.app.video_flow.allowed("u2"))
+        self.assertEqual(self.app._photo_access("u2"), (False, True))
         self.callback("video:agree")  # The old sandbox shortcut is ignored.
-        self.assertEqual(self.app.ui.current("u1").screen, "video_agree")
-        self.callback("video:real")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_subject")
         self.callback("video:subject:self_adult")
-        self.callback("video:rights")
-        self.callback("video:transfer")  # Does not skip the processing consent.
-        self.assertEqual(self.app.ui.current("u1").screen, "video_processing")
+        self.callback("video:transfer")  # Old Gemini-specific consent cannot be accepted.
+        self.assertEqual(self.app.ui.current("u1").screen, "video_pd")
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
         self.assertEqual(self.transport.downloaded_urls, [])
-        self.callback("video:processing")
-        self.assertEqual(self.app.ui.current("u1").screen, "video_transfer")
-        self.callback("video:transfer")
-        self.assertEqual(self.app.ui.current("u1").screen, "video_offer")
-        self.callback("video:offer")
+        self.callback("video:doc:consent:" + stamp)
+        self.assertEqual(self.app.ui.current("u1").screen, "video_pd")
+        self.assertFalse(self.app._photo_consent_current("u1"))
+        self.callback("video:doc:offer:1.5")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_source")
+        self.assertTrue(self.app._photo_consent_current("u1"))
+        self.callback("menu")
+        self.callback("video:menu")
+        self.callback("video:kind:archive")
+        self.callback("video:subject:self_adult")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_source")
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
         self.callback("video:preset")
         self.callback("video:audio:silent")
@@ -201,10 +214,51 @@ class MaxApplicationTests(TestCase):
         with self.database.read() as conn:
             order = conn.execute("SELECT * FROM video_jobs").fetchone()
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM pd_consent_events").fetchone()[0], 1)
+            self.assertEqual(conn.execute("SELECT document_type,document_version FROM max_legal_acceptances")
+                             .fetchone()[:], ("ravuna-unified-offer", "1.5"))
         self.assertEqual((order["terms_version"], order["price_minor"]), ("video-real-v1", 19900))
         self.assertTrue(payment.video.transfer_allowed(order))
-        self.callback("video:revoke:" + order["token"])
+        self.callback("pd:revoke")
         self.assertFalse(payment.video.transfer_allowed(payment.video.row(token=order["token"])))
+        self.assertFalse(self.app._photo_consent_current("u1"))
+
+    def test_public_photo_rollout_requires_separate_current_consent_before_download(self):
+        manifest_path = self.settings.data_dir / "pd-consent-policy.json"
+        def revision(value):
+            manifest = json.dumps({"revision": value, "document_sha256": "a" * 64, "scopes": {
+                "gemini_photo": {"name": "Fixture", "countries": ["DE"]},
+                "openai_photo": {"name": "Fixture 2", "countries": ["FR"]},
+                "gemini_video": {"name": "Fixture", "countries": ["DE"]},
+            }}).encode()
+            manifest_path.write_bytes(manifest)
+            settings = replace(self.settings, pd_photo_rollout=True,
+                               pd_consent_policy_sha256=hashlib.sha256(manifest).hexdigest())
+            self.app.settings = self.demo.settings = settings
+            return settings.pd_consent_policy_sha256
+        stamp = revision("v1")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.assertEqual(self.transport.downloaded_urls, [])
+        self.callback("legal:accept_all")
+        self.assertFalse(self.app._photo_consent_current("u1"))
+        self.callback("pd:doc:offer:1.5")
+        self.assertFalse(self.app._photo_consent_current("u1"))
+        self.callback("pd:doc:consent:" + stamp)
+        self.assertTrue(self.app._photo_consent_current("u1"))
+        self.app.settings = self.demo.settings = replace(self.app.settings, image_provider="openai")
+        self.assertTrue(self.app._photo_consent_current("u1"))
+        self.assertTrue(self.app.adapter._require_consent("u1") is None)
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.assertEqual(len(self.transport.downloaded_urls), 1)
+        with self.database.read() as conn:
+            self.assertEqual(conn.execute("SELECT document_type,document_version FROM max_legal_acceptances")
+                             .fetchone()[:], ("ravuna-unified-offer", "1.5"))
+        new_stamp = revision("v2")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.callback("pd:doc:consent:" + stamp)
+        self.assertFalse(self.app._photo_consent_current("u1"))
+        self.callback("pd:doc:consent:" + new_stamp)
+        self.assertTrue(self.app._photo_consent_current("u1"))
 
     def test_sandbox_video_menu_to_single_checkout_without_taking_photo_credits(self):
         self.settings = replace(

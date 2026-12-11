@@ -31,6 +31,15 @@ pending request; a previous or latest completed work is never used as fallback.
 
 ## Single-screen shell
 
+For the unified photo/video rollout, one screen has two independent actions:
+“Принимаю оферту” and “Даю согласие на обработку ПДн”. The policy is a
+reference, not a third action. A completed step is not asked again for the
+same revision; switching between scopes already covered by the consent does
+not invalidate it. In the closed owner-only video pilot the ordinary photo
+path remains unchanged for everyone else. After choosing a video scenario,
+the owner makes one age/rights and subject choice on the scenario card.
+Service-side review is required for other adults and minors before checkout.
+
 - With `MAX_SINGLE_SCREEN_UI_ENABLED=true`, each MAX dialog has one bot-owned
   active UI message. Menu callbacks replace its text, media and keyboard with
   `notify=false`; they do not append a new menu message.
