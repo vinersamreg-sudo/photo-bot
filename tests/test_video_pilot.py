@@ -240,6 +240,7 @@ class VideoPilotTests(unittest.TestCase):
         first, second = [self.order(transfer_consent=proof) for _ in range(2)]
         for row in (first, second):
             self.jobs.accept(self.signed(row))
+            self.now += timedelta(milliseconds=1)
         provider, exporter = self.fake_generation()
         provider.generate.side_effect = [VideoProviderError("provider_timeout", unknown=True), provider.generate.return_value]
         self.jobs.generate_one(provider, exporter=exporter)
