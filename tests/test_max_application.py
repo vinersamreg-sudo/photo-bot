@@ -59,7 +59,7 @@ from app.payment_webhook import PaymentWebhookServer
 from app.provider_context import ProviderContextService
 from app.provider_router import select_image_provider
 from app.video_export import available as video_export_available, validate_final
-from app.video_max import VIDEO_BRIEF
+from app.video_max import VIDEO_BRIEF, VIDEO_INTAKE
 from app.video_profiles import PROFILES
 from app.video_provider import VideoResult
 
@@ -214,15 +214,45 @@ class MaxApplicationTests(TestCase):
         self.app.settings = self.demo.settings = self.settings
         self.callback("video:cancel:" + order["token"])
         self.callback("video:menu")
-        self.callback("video:kind:archive")
+        self.callback("video:kind:card")
         self.assertEqual(self.app.ui.current("u1").screen, "video_source")
         Image.new("RGB", (320, 240), "#073025").save(self.source)
+        caption = "Пусть падает снег и звучит пожелание."
+        event = parse_update({
+            "update_type": "message_created", "timestamp": 1,
+            "message": {"sender": {"user_id": "u1"}, "recipient": {"chat_id": "c1", "chat_type": "dialog"},
+                        "body": {"mid": "photo-with-caption", "text": caption, "attachments": [
+                            {"type": "image", "payload": {"url": "https://iu.oneme.ru/source"}},
+                        ]}},
+        })
+        with patch.object(self.app.video_flow, "_present_order", side_effect=MaxTransportError("temporary failure")):
+            with self.assertRaises(MaxTransportError):
+                self.app.handle(event)
+        with self.database.read() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM video_jobs WHERE kind='card'").fetchone()[0], 1)
+        self.app.handle(event)
+        self.assertEqual(self.app.ui.current("u1").screen, "video_order")
+        self.assertFalse(self.app.handle(event))
+        with self.database.read() as conn:
+            card = conn.execute("SELECT * FROM video_jobs WHERE kind='card'").fetchone()
+        self.assertEqual(card["instruction"], caption)
+        self.assertIn(("OutSum", "199.00"), payment.video.form(card, "https://ravuna.ru").fields)
+        self.callback("video:cancel:" + card["token"])
+        self.callback("video:menu")
+        self.callback("video:kind:shoot")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_source")
+        brief_first = "Плавное движение камеры, мягкий свет."
+        self.app.handle(self.event("message_created", text=brief_first))
+        self.assertEqual(self.app.ui.current("u1").context["brief"], brief_first)
+        Image.new("RGB", (320, 240), "#127540").save(self.source)
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
-        self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
-        self.app.handle(self.event("message_created", text="Новый ролик с другого фото."))
+        self.assertEqual(self.app.ui.current("u1").screen, "video_order")
         with self.database.read() as conn:
             orders = conn.execute("SELECT * FROM video_jobs").fetchall()
-            self.assertEqual(len(orders), 2)
+            self.assertEqual(len(orders), 3)
+            self.assertEqual(conn.execute("SELECT instruction FROM video_jobs WHERE kind='shoot'").fetchone()[0],
+                             brief_first)
+            self.assertTrue(all(o["paid_at"] is None for o in orders))
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM pd_consent_events").fetchone()[0], 1)
         self.callback("pd:revoke")
         self.assertTrue(all(not payment.video.transfer_allowed(row) for row in orders))
@@ -277,7 +307,7 @@ class MaxApplicationTests(TestCase):
         self.addCleanup(export_check.stop)
         demos = self.settings.data_dir / "video-demo"
         demos.mkdir()
-        for name in ("wildberries", "ozon"):
+        for name in ("archive", "wildberries", "ozon"):
             (demos / f"{name}-demo.mp4").touch()
         fake_demo_send = patch.object(self.transport, "send_video_file_once", create=True)
         sent = fake_demo_send.start()
@@ -293,14 +323,20 @@ class MaxApplicationTests(TestCase):
         self.callback("video:menu")
         self.assertEqual(self.app.ui.current("u1").screen, "video_menu")
         self.assertIn("199 ₽", shown()[0])
+        self.assertEqual(shown()[1][0].text, "✨ Создать видео из фотографии")
+        self.callback("video:kind:general")
+        self.assertIn(VIDEO_INTAKE, shown()[0])
+        sent.assert_called_once_with("u1", demos / "archive-demo.mp4", "Пример видео, созданного ИИ. Одно видео — 199 ₽.")
+        sent.reset_mock()
+        self.callback("video:menu")
         self.callback("video:kind:wb")
-        sent.assert_called_once_with("u1", demos / "wildberries-demo.mp4", "Синтетический пример. Одно видео — 199 ₽.")
+        sent.assert_called_once_with("u1", demos / "wildberries-demo.mp4", "Пример видео, созданного ИИ. Одно видео — 199 ₽.")
         sent.reset_mock()
         self.callback("video:menu")
         self.callback("video:kind:ozon")
         self.assertEqual(self.app.ui.current("u1").screen, "video_source")
         self.assertIn("199 ₽", shown()[0])
-        sent.assert_called_once_with("u1", demos / "ozon-demo.mp4", "Синтетический пример. Одно видео — 199 ₽.")
+        sent.assert_called_once_with("u1", demos / "ozon-demo.mp4", "Пример видео, созданного ИИ. Одно видео — 199 ₽.")
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
         self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
         self.assertEqual(shown()[0], VIDEO_BRIEF)
@@ -324,6 +360,38 @@ class MaxApplicationTests(TestCase):
         self.assertIsNotNone(payment.video)
         self.app.handle(self.event("bot_started"))
         self.assertEqual(self.app.ui.current("u1"), checkout)
+
+    def test_video_intake_can_retry_invalid_photo_and_description_without_losing_draft(self):
+        self.settings = replace(
+            self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+            video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60,
+            gemini_api_key="not-used",
+        )
+        self.app, _ = self.paid_application()
+        self.app.handle(self.event("bot_started"))
+        self.callback("video:menu")
+        self.callback("video:kind:general")
+        bad_url = "https://iu.oneme.ru/invalid"
+        self.transport.failed_download_urls.add(bad_url)
+        self.app.handle(self.event("message_created", image_url=bad_url, text="Плавное движение."))
+        current = self.app.ui.current("u1")
+        self.assertEqual(current.screen, "video_source")
+        self.assertEqual(current.context["brief"], "Плавное движение.")
+        self.assertIn("Не удалось открыть фото", self.transport.edits[-1][1])
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source", text="а" * 401))
+        current = self.app.ui.current("u1")
+        self.assertEqual(current.screen, "video_brief")
+        self.assertIn("source", current.context)
+        self.assertNotIn("brief", current.context)
+        self.assertIn("400 символов", self.transport.edits[-1][1])
+        with self.database.read() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM video_jobs").fetchone()[0], 0)
+        with patch("app.video_orders.export_available", return_value=True):
+            self.app.handle(self.event("message_created", text="Итоговое описание, без звука."))
+        self.assertEqual(self.app.ui.current("u1").screen, "video_order")
+        with self.database.read() as conn:
+            order = conn.execute("SELECT kind, instruction, price_minor, paid_at FROM video_jobs").fetchone()
+        self.assertEqual(tuple(order), ("general", "Итоговое описание, без звука.", 19900, None))
 
     @skipUnless(video_export_available(), "FFmpeg needed for the loopback video lifecycle")
     def test_video_loopback_sandbox_from_max_to_delivered_mp4(self):
