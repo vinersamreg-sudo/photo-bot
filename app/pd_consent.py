@@ -16,19 +16,22 @@ _SCHEMA = """CREATE TABLE IF NOT EXISTS pd_consent_events (
     action TEXT NOT NULL CHECK(action IN ('accepted','revoked')))"""
 
 
-def load_consent(settings):
-    """Pinned manifest of the approved document and covered processing scopes."""
-    expected = settings.pd_consent_policy_sha256
-    if not _DIGEST.fullmatch(expected):
+def _valid_geography(recipient):
+    # Manifests predating explicit geography used a country list.
+    mode = recipient.get("geography", "countries")
+    if mode == "global":
+        return "countries" not in recipient
+    countries = recipient.get("countries")
+    return (mode == "countries" and isinstance(countries, list) and bool(countries)
+            and all(isinstance(country, str) and re.fullmatch(r"[A-Z]{2}", country)
+                    for country in countries))
+
+
+def parse_consent_manifest(raw):
+    """Validate only the document manifest format, not permission to transfer."""
+    if len(raw) > 8192:
         return None
-    path = settings.data_dir / "pd-consent-policy.json"
     try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        with path.open("rb") as handle:
-            raw = handle.read(8193)
-        if len(raw) > 8192 or hashlib.sha256(raw).hexdigest() != expected:
-            return None
         policy = json.loads(raw)
         revision = policy["revision"]
         if not isinstance(revision, str) or not _REVISION.fullmatch(revision):
@@ -39,16 +42,32 @@ def load_consent(settings):
         for key, recipient in scopes.items():
             if (not _SCOPE.fullmatch(key) or not isinstance(recipient, dict)
                     or not isinstance(recipient.get("name"), str) or not recipient["name"].strip()
-                    or not isinstance(recipient.get("countries"), list) or not recipient["countries"]
-                    or not all(isinstance(country, str) and re.fullmatch(r"[A-Z]{2}", country)
-                               for country in recipient["countries"])):
+                    or not _valid_geography(recipient)):
                 return None
         if set(policy) != {"revision", "scopes", "document_sha256"} or not _DIGEST.fullmatch(policy["document_sha256"]):
             return None
-        return {**policy, "sha256": expected,
-                "url": f"https://ravuna.ru/legal/personal-data-{revision}.html"}
-    except (OSError, ValueError, TypeError, KeyError):
+        return policy
+    except (ValueError, TypeError, KeyError):
         return None
+
+
+def load_consent(settings):
+    """Load the manifest selected by the existing runtime pin."""
+    expected = settings.pd_consent_policy_sha256
+    if not _DIGEST.fullmatch(expected):
+        return None
+    path = settings.data_dir / "pd-consent-policy.json"
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        with path.open("rb") as handle:
+            raw = handle.read(8193)
+    except OSError:
+        return None
+    if hashlib.sha256(raw).hexdigest() != expected or not (policy := parse_consent_manifest(raw)):
+        return None
+    return {**policy, "sha256": expected,
+            "url": f"https://ravuna.ru/legal/personal-data-{policy['revision']}.html"}
 
 
 def document_choices(database, actor, policy, scope, prefix):

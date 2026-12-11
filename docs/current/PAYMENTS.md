@@ -39,14 +39,18 @@ Production only sends through the approved private mTLS Gemini gateway.
 The infrastructure photo and payment routes are unchanged.
 
 Use one private `data/pd-consent-policy.json` with `revision`,
-`document_sha256` for the final immutable consent HTML, and `scopes` mapping
-each covered operation to verified `name` and ISO country list. Include
-`gemini_video` and the configured photo scope (`openai_photo` on VDSina).
-Publish the approved offer 1.5, policy and consent at
-`/legal/personal-data-<revision>.html` before pinning the manifest with
-`RAVUNA_PDN_POLICY_SHA256`. Keep `RAVUNA_PDN_PHOTO_ROLLOUT=false` for limited
-video access. The pin must be based on the verified recipients, countries
-and actual approved processing conditions; it does not substitute for them.
+`document_sha256` for the final immutable consent HTML, and `scopes`.
+Each scope has a verified `name` and `geography`: either `"countries"` with
+a nonempty `countries` list of two-letter codes, or `"global"` without a
+`countries` field. Legacy country lists without `geography` remain readable.
+Use `"global"` for both `openai_photo` and `gemini_video` in the current
+Ravuna manifest; do not encode examples as a fixed list or use placeholder codes.
+Validate the manifest offline with `parse_consent_manifest`. Set the existing
+`RAVUNA_PDN_POLICY_SHA256` only after publishing the approved offer 1.5, privacy
+policy and versioned consent (`/legal/personal-data-<revision>.html`) and fulfilling
+the applicable transfer requirements. A valid schema, a global declaration,
+and provider letters do not establish compliance by themselves. There is no
+second runtime pin. Keep `RAVUNA_PDN_PHOTO_ROLLOUT=false` for limited video access.
 The server stores the customer's existing consent event and offer version,
 rechecks before payment and egress, and blocks further processing after
 withdrawal. Later reacceptance does not revive a previously bound order.

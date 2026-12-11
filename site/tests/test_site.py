@@ -117,9 +117,12 @@ class RavunaSiteTests(unittest.TestCase):
         forbidden_price = f"{3 * 50 - 1} ₽"
         self.assertNotIn(forbidden_price, self.html)
 
-    def test_revision_14_has_approved_date_but_requires_publication(self):
-        for page in ("legal/offer.html", "legal/payment-refund.html"):
-            self.assertIn('Редакция 1.4 от <time datetime="2026-10-23">23 октября 2026 г.</time>', self.pages[page])
+    def test_document_revisions_require_publication(self):
+        for page, revision, date, label in (
+            ("legal/offer.html", "1.5", "2026-12-11", "11 декабря 2026 г."),
+            ("legal/payment-refund.html", "1.4", "2026-10-23", "23 октября 2026 г."),
+        ):
+            self.assertIn(f'Редакция {revision} от <time datetime="{date}">{label}</time>', self.pages[page])
             self.assertIn("Действует с момента публикации.", self.pages[page])
 
     def test_all_public_tariffs_match_backend_registry(self):
@@ -315,26 +318,35 @@ class RavunaSiteTests(unittest.TestCase):
     # 32
     def test_offer_has_price_delivery_and_refund(self) -> None:
         offer = self.pages["legal/offer.html"]
-        for text in ("49 ₽", "доставляются в диалог", "Возврат", "Robokassa", "не является подпиской"):
+        for text in ("49 ₽", "199 ₽", "доставляются в диалог", "Возврат", "Robokassa",
+                     "не является подпиской", "Робочеки СМЗ", "24 часов"):
             self.assertIn(text, offer)
 
     # 33
     def test_privacy_discloses_real_data_flow(self) -> None:
         privacy = self.pages["legal/privacy.html"]
-        for text in ("идентификатор пользователя", "фотографии", "OpenAI", "Hetzner", "GitHub", "Robokassa", "Трансграничная"):
+        for text in ("идентификатор аккаунта", "фотографии", "OpenAI", "Hetzner",
+                     "REG.Облако", "VDSina", "ООО «РОБОКАССА»", "Google Cloud EMEA Limited", "ст. 12"):
             self.assertIn(text, privacy)
+        self.assertNotIn("GitHub", privacy)
 
     # 34
     def test_privacy_discloses_retention_and_cookies(self) -> None:
         privacy = self.pages["legal/privacy.html"]
-        for text in ("до 30 дней", "до 180 дней", "24 часов", "не устанавливает cookies"):
+        for text in ("до 30 дней", "до 180 дней", "30 календарных дней", "180 календарных дней",
+                     "не устанавливает cookies"):
             self.assertIn(text, privacy)
 
     # 35
-    def test_consent_matches_actual_save_semantics(self) -> None:
-        consent = self.pages["legal/personal-data.html"]
-        self.assertIn("только после фактического успешного сохранения и проверки", consent)
-        self.assertIn("Неуспешная или отклонённая загрузка", consent)
+    def test_current_consent_is_standalone_versioned_and_keeps_old_text(self) -> None:
+        index = self.pages["legal/personal-data.html"]
+        for version in ("2026-07-19", "2026-12-11"):
+            self.assertIn(f"/legal/personal-data-{version}.html", index)
+        consent = load("legal/personal-data-2026-12-11.html")
+        for text in ("отдельно от оферты", "OpenAI", "Google Cloud EMEA Limited", "законного представителя"):
+            self.assertIn(text, consent)
+        self.assertIn("только после фактического успешного сохранения и проверки",
+                      load("legal/personal-data-2026-07-19.html"))
 
     # 36
     def test_payment_page_is_truthful(self) -> None:
