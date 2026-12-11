@@ -14,15 +14,21 @@ from app.pd_consent import (
     OFFER_REVISION, OFFER_URL, accept_document, accepted, document_choices, load_consent, offer_accepted,
 )
 from app.video_orders import KINDS, MAX_INPUT_BYTES, TERMS_VERSION, VideoCheckoutUnavailable
-from app.video_privacy import REAL_TERMS_VERSION, SUBJECTS, load_policy, permits, pilot_owner
-from app.video_profiles import (AUDIO_LABELS, DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES,
-                                price_label, validate_audio, voice_limit)
+from app.video_privacy import REAL_TERMS_VERSION, load_policy, pilot_owner
+from app.video_profiles import AUDIO_LABELS, DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES, price_label
 from app.video_provider import GeminiOmni, RemoteGeminiOmni
 
 LOG = logging.getLogger(__name__)
 BACK = Button("← В главное меню", "nav:back:main")
+RETIRED_SCREENS = {"video_subject", "video_agree", "video_profile", "video_audio", "video_voice"}
 DEMO_NAME = {"archive": "archive", "together": "couple", "card": "new-year",
              "shoot": "photoshoot", "wb": "wildberries", "ozon": "ozon", "ad": "coffee"}
+VIDEO_BRIEF = (
+    "🎬 Опишите желаемое видео\n\n"
+    "Расскажите, что должно происходить в видео.\n"
+    "При желании укажите музыку, звуки или текст, который нужно произнести.\n\n"
+    "Например:\nдевочка танцует, вокруг падает снег, играет новогодняя музыка."
+)
 
 
 class VideoFlow:
@@ -71,6 +77,9 @@ class VideoFlow:
             text = (event.text or "").strip()
             if text.casefold() in {"/start", "старт"}:
                 return False
+            if current.screen in RETIRED_SCREENS:
+                self._restart(actor)
+                return True
             if event.image_url and current.screen.startswith("video_") and current.screen != "video_source":
                 self.app.transport.send_message(actor, "Сначала пройдите шаги видеозаказа, затем загрузите фото.", ())
                 return True
@@ -89,23 +98,16 @@ class VideoFlow:
                         photo.unlink(missing_ok=True)
                 self._brief(actor, current.context, key)
                 return True
-            if current.screen == "video_brief" and text and not event.image_url:
-                self._sound(actor, current.context, text)
-                return True
-            if current.screen == "video_voice" and text and not event.image_url:
-                context = current.context
-                try:
-                    validate_audio(PROFILES[context["profile"]], "voice", text)
-                except ValueError:
-                    self._voice(actor, context, retry=True)
-                    return True
-                self._checkout(actor, dialog, context, "voice", text)
+            if current.screen == "video_brief" and text:
+                self._checkout(actor, dialog, current.context, text)
                 return True
             if current.screen in {"video_source", "video_brief"}:
                 hint = ("Прикрепите одно фото или выберите работу кнопкой."
-                        if current.screen == "video_source" else "Напишите описание или выберите готовый сценарий.")
+                        if current.screen == "video_source" else "Напишите, что должно происходить в видео.")
                 self.app.transport.send_message(actor, hint, ())
                 return True
+            if current.screen.startswith("video_"):
+                return True  # Never treat text from a retired video screen as a photo edit.
         except (ValueError, OSError):
             self.send(actor, "Не удалось подготовить видео. Проверьте фото или выберите другое.", (), "error")
             return True
@@ -126,34 +128,13 @@ class VideoFlow:
                                    + " · " + row["created_at"][:10],
                                    "video:status:" + row["token"]) for row in orders),
                       "orders")
+        elif current_step in RETIRED_SCREENS:
+            self._restart(actor)
         elif action.startswith("video:kind:") and current_step == "video_menu":
             kind = action.rsplit(":", 1)[-1]
             if kind not in KINDS:
                 return True
-            if kind == "ozon":
-                self.send(actor, "Формат видеообложки Ozon · 8 секунд · до 20 МБ.\n"
-                          "Выберите 1:1, только если кабинет продавца подтверждает его для вашей категории.",
-                          tuple(Button(PROFILES[p].ratio, "video:profile:" + p)
-                                for p in PROFILE_CHOICES[kind]), "profile", {"kind": kind})
-            else:
-                self._profile(actor, kind, PROFILE_CHOICES.get(kind, (DEFAULT_PROFILE,))[0])
-        elif action.startswith("video:profile:") and current_step == "video_profile":
-            profile = action.rsplit(":", 1)[-1]
-            kind = context.get("kind")
-            if profile in PROFILE_CHOICES.get(kind, ()):
-                self._profile(actor, kind, profile)
-        elif action == "video:agree" and current_step == "video_agree" and not self.jobs.production:
-            self._source_step(actor, dialog, {**context, "terms": TERMS_VERSION,
-                                               "agreed": self.jobs.clock().isoformat()})
-        elif action.startswith("video:subject:") and current_step == "video_subject":
-            policy = self._matching_policy(context)
-            subject = action.rsplit(":", 1)[-1]
-            if policy and policy["offer_revision"] == OFFER_REVISION and subject in policy["subjects"]:
-                # This one explicit choice attests both adult requester and rights for this source.
-                stamp = self.jobs.clock().isoformat()
-                context = {**context, "consent": {**context["consent"], "subject": subject,
-                                                "buyer_adult_at": stamp, "rights_at": stamp}}
-                self._unified_source(actor, dialog, context, load_consent(self.app.settings))
+            self._profile(actor, dialog, kind, PROFILE_CHOICES.get(kind, (DEFAULT_PROFILE,))[0])
         elif action.startswith("video:doc:") and current_step == "video_pd":
             policy = load_consent(self.app.settings)
             if (self._matching_policy(context) and policy and "gemini_video" in policy["scopes"]
@@ -173,16 +154,6 @@ class VideoFlow:
             if not row or not row[0]:
                 raise ValueError("Gallery work unavailable")
             self._brief(actor, context, self.jobs.save_source(Path(row[0])))
-        elif action == "video:preset" and current_step == "video_brief":
-            self._sound(actor, context, KINDS[context["kind"]][1])
-        elif action == "video:sound" and current_step == "video_voice":
-            self._sound(actor, context, context["prompt"])
-        elif action.startswith("video:audio:") and current_step == "video_audio":
-            mode = action.rsplit(":", 1)[-1]
-            if mode == "voice":
-                self._voice(actor, context)
-            elif mode in AUDIO_LABELS:
-                self._checkout(actor, dialog, context, mode)
         elif action.startswith("video:renew:") and current_step == "video_order":
             token = action.rsplit(":", 1)[-1]
             row = self.jobs.owned(dialog.user_id, token)
@@ -207,6 +178,10 @@ class VideoFlow:
                           (Button("Статус заказа", "video:status:" + token),), "order")
         return True
 
+    def _restart(self, actor):
+        self.send(actor, "Сценарий видеозаказа обновился. Выберите направление заново.",
+                  (Button("К сценариям", "video:menu"),), "error")
+
     def _matching_policy(self, context):
         policy = load_policy(self.app.settings)
         if not policy or context.get("consent", {}).get("policy_sha256") != policy["sha256"]:
@@ -227,15 +202,18 @@ class VideoFlow:
             text, buttons = document_choices(self.app.database, actor, policy, "gemini_video", "video:doc:")
             self.send(actor, text, buttons, "pd", context)
             return
-        self._source_step(actor, dialog, {**context, "terms": REAL_TERMS_VERSION,
-            "agreed": context["consent"]["rights_at"],
+        with self.app.database.read() as connection:
+            agreed_at = connection.execute(
+                "SELECT occurred_at FROM pd_consent_events WHERE id=?", (acceptance_id,)
+            ).fetchone()[0]
+        self._source_step(actor, dialog, {**context, "terms": REAL_TERMS_VERSION, "agreed": agreed_at,
             "consent": {**context["consent"], "pd_acceptance_id": acceptance_id}})
 
     def _source_step_allowed(self, actor, context):
         if context.get("terms") == TERMS_VERSION:
             return not self.jobs.production and context.get("agreed") and "consent" not in context
         proof = context.get("consent")
-        if context.get("terms") != REAL_TERMS_VERSION or not permits(self.app.settings, proof):
+        if context.get("terms") != REAL_TERMS_VERSION or not self._matching_policy(context):
             return False
         acceptance_id = proof.get("pd_acceptance_id")
         return bool(acceptance_id and self._pd_acceptance(actor, load_consent(self.app.settings)) == acceptance_id)
@@ -244,8 +222,9 @@ class VideoFlow:
         if not dialog.user_id or context.get("kind") not in KINDS or not self._source_step_allowed(actor, context):
             self.send(actor, "Условия недоступны или изменились. Откройте видеозаказ заново.", (), "error")
             return
+        opening = context.get("opening", "")
         if context["terms"] != REAL_TERMS_VERSION:
-            self.send(actor, "Прикрепите одно синтетическое изображение.", (), "source", context)
+            self.send(actor, opening + "Прикрепите одно синтетическое изображение.", (), "source", context)
             return
         with self.app.database.read() as con:
             choices = con.execute("""SELECT v.id,i.title FROM gallery_versions v JOIN gallery_items i
@@ -253,9 +232,12 @@ class VideoFlow:
                 AND v.unlock_status='unlocked' AND v.original_path IS NOT NULL
                 ORDER BY v.created_at DESC LIMIT 5""", (dialog.user_id,)).fetchall()
         buttons = tuple(Button((row["title"] or "Работа")[:45], "video:work:" + row["id"]) for row in choices)
-        self.send(actor, "Прикрепите одно фото или выберите работу с уже открытым оригиналом.", buttons, "source", context)
+        upload = "Прикрепите одно фото. Загружайте только материалы, которые вправе использовать."
+        if choices:
+            upload += " Можно выбрать работу с открытым оригиналом."
+        self.send(actor, opening + upload, buttons, "source", context)
 
-    def _profile(self, actor, kind, profile):
+    def _profile(self, actor, dialog, kind, profile):
         title, desc = KINDS[kind]
         media_root = self.app.settings.data_dir / "video-demo"
         demo_name = "ozon-square" if profile == "ozon-square-v1" else DEMO_NAME[kind]
@@ -270,43 +252,31 @@ class VideoFlow:
         policy = load_policy(self.app.settings)
         unified = load_consent(self.app.settings)
         opening = f"{title} · {price_label()}\n{PROFILES[profile].description}\n\n{desc}\n\n"
+        context = {"kind": kind, "profile": profile, "opening": opening}
         if policy and policy["offer_revision"] == OFFER_REVISION and unified and "gemini_video" in unified["scopes"]:
-            notice = ("Если вам 18+, выберите, кто на фото. Выбор подтверждает, что у вас есть право "
-                      "использовать этот снимок. Для чужих и детских фото проверим основания до оплаты.")
-            buttons = tuple(Button(SUBJECTS[s], "video:subject:" + s) for s in SUBJECTS if s in policy["subjects"])
-            self.send(actor, opening + notice, buttons, "subject", {"kind": kind, "profile": profile,
+            self._unified_source(actor, dialog, {**context,
                 "consent": {"policy_sha256": policy["sha256"], "revision": policy["revision"],
-                            "offer_revision": policy["offer_revision"]}})
+                            "offer_revision": policy["offer_revision"]}}, unified)
         elif not self.jobs.production:
-            buttons = (Button("Синтетическое фото", "video:agree"),)
-            self.send(actor, opening + "Для теста используйте только синтетическое фото.", buttons, "agree",
-                      {"kind": kind, "profile": profile})
+            self._source_step(actor, dialog, {**context, "terms": TERMS_VERSION,
+                                               "agreed": self.jobs.clock().isoformat()})
         else:
             self.send(actor, "Условия видеозаказа сейчас недоступны.", (), "error")
 
     def _brief(self, actor, context, source):
-        if context.get("terms") == REAL_TERMS_VERSION and not self.jobs.validate_real_source(source, context["consent"]):
-            self.send(actor, "Этот исходник пока не допущен к передаче. Оплата не открыта.", (), "error")
-            return
-        self.send(actor, "Выберите готовый сценарий или напишите свой (до 400 символов).",
-                  (Button("Использовать готовый сценарий", "video:preset"),), "brief",
-                  {**context, "source": source})
+        if context.get("terms") == REAL_TERMS_VERSION:
+            proof = self.jobs.review_real_source(source, context["consent"])
+            if not proof:
+                self.send(actor, "Это фото пока не допущено к обработке. Прикрепите другое фото: оплата не открыта.",
+                          (), "source", context)
+                return
+            context = {**context, "consent": proof}
+        self.send(actor, VIDEO_BRIEF, (), "brief", {**context, "source": source})
 
-    def _sound(self, actor, context, prompt):
+    def _checkout(self, actor, dialog, context, prompt):
         if not prompt.strip() or len(prompt) > 400:
-            self._brief(actor, context, context["source"])
+            self.send(actor, "Сократите описание до 400 символов.\n\n" + VIDEO_BRIEF, (), "brief", context)
             return
-        self.send(actor, "Какой звук добавить?",
-                  tuple(Button(label, "video:audio:" + mode) for mode, label in AUDIO_LABELS.items()),
-                  "audio", {**context, "prompt": prompt})
-
-    def _voice(self, actor, context, retry=False):
-        count = voice_limit(PROFILES[context["profile"]])
-        prefix = "Текст слишком длинный или не на русском. " if retry else ""
-        self.send(actor, f"{prefix}Пришлите короткий текст по-русски (до {count} слов, числа — словами).",
-                  (Button("Выбрать другой звук", "video:sound"),), "voice", context)
-
-    def _checkout(self, actor, dialog, context, mode, voice=""):
         s = self.app.settings
         profile = context.get("profile", DEFAULT_PROFILE)
         if not (s.video_provider_enabled and self.jobs.can_export(profile)
@@ -314,15 +284,13 @@ class VideoFlow:
             self.send(actor, "Видеогенерация выключена. Оплата недоступна.", (), "error")
             return
         try:
-            row = self.jobs.create(dialog.user_id, context["kind"], context["prompt"], context["source"],
-                                   agreed_at=context.get("agreed"), profile=profile, audio_mode=mode, voice_text=voice,
+            row = self.jobs.create(dialog.user_id, context["kind"], prompt, context["source"],
+                                   agreed_at=context.get("agreed"), profile=profile, audio_mode="auto",
                                    transfer_consent=context.get("consent"))
         except VideoCheckoutUnavailable:
             reason = ("В закрытом пилоте доступен один заказ в пределах подтверждённого бюджета. Оплата не открыта."
                       if self.jobs.production else "Сейчас нет свободного бюджета на новое видео. Оплата не открыта.")
-            self.send(actor, reason,
-                      tuple(Button(label, "video:audio:" + code) for code, label in AUDIO_LABELS.items()),
-                      "audio", context)
+            self.send(actor, reason, (), "brief", context)
             return
         self._present_order(actor, row)
 

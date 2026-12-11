@@ -38,12 +38,13 @@ callbacks are reconciled at their original amount without changing paid records.
 Default and Wildberries orders
 are 6 seconds at 720×1280 (9:16); Wildberries exports at 25 fps and at most
 50 MB. Ozon video covers use 8 seconds, no padding, and at most 20 MB.
-Use 900×1200 (3:4) by default; 1080×1080 (1:1) is only for a category where
-the seller cabinet confirms square video covers.
+New MAX Ozon orders automatically use 900×1200 (3:4). Existing square
+(1080×1080) orders keep their stored profile.
 Gemini receives 720p vertical input parameters for all profiles; Ozon output
 is cropped and scaled locally. The source shot should keep the product centered
-and be intelligible without audio. Modes: music, natural sounds, Russian
-voice-over (short text, numbers in words), and no sound.
+and be intelligible without audio. New orders send one brief including
+optional audio preferences; Gemini chooses the sound when not specified.
+Existing orders keep their stored audio mode.
 `ffmpeg` and `ffprobe` on PATH are required for new checkouts; sounding results
 need audible AAC, and silent results have no audio track. At Standard Omni 1.2
 pricing, video output costs about $0.417 for 6s or $0.556 for 8s, before
@@ -76,9 +77,10 @@ The policy supplies `revision`, `offer_revision`, `offer_notice`, `recipient`,
 `subjects` (`self_adult`, `other_adults`, `guardian`). Production additionally
 requires `live_pilot_approved: true` and a private `approval_reference` to the
 verified release record. Never use fixture policy text in production.
-For `other_adults` / `guardian`, `reviewed_sources` maps the SHA-256 of the
-normalized private JPEG to its approved subject category. Obtain and preserve
-the underlying rights evidence separately; a UI declaration does not prove it.
+For new real-photo orders, `reviewed_sources` maps the SHA-256 of the
+normalized private JPEG to its approved subject category, including
+`self_adult` when applicable. Obtain and preserve the underlying evidence
+separately. Do not infer the subject category or the buyer's age from upload.
 Derive the digest from the exact reviewed upload (or exact unlocked original)
 with `python -m app.video_operator source-digest <private-file>` on the same
 runtime. This reads locally and creates no copy or API request.

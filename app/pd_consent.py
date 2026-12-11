@@ -58,9 +58,10 @@ def document_choices(database, actor, policy, scope, prefix):
         offer = offer_accepted(connection, actor)
         consent = accepted(connection, actor, policy, scope)
     text = "Перед началом подтвердите два документа Ravuna."
-    choices = (Button("Прочитать оферту", OFFER_URL), Button("Прочитать согласие", policy["url"]))
+    choices = (Button("Прочитать оферту", OFFER_URL), Button("Прочитать согласие", policy["url"]),
+               Button("Политика ПДн", "https://ravuna.ru/legal/privacy.html"))
     if not offer:
-        choices += (Button("☐ Принимаю оферту", prefix + "offer:" + OFFER_REVISION),)
+        choices += (Button("☐ Принимаю условия публичной оферты", prefix + "offer:" + OFFER_REVISION),)
     else:
         text += "\n✓ Оферта принята"
     if not consent:

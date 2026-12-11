@@ -1327,9 +1327,11 @@ class MaxApplication:
         self._send_message(actor, text, (*buttons, Button("← В главное меню", "menu")), screen="pd_consent")
 
     def _show_main(self, user_id: str, dialog: MaxDialog, event_key: str) -> None:
-        if self.settings.pd_photo_rollout and not self._photo_consent_current(user_id):
-            self._show_pd(user_id)
-            return
+        if (self.settings.pd_photo_rollout or
+                (self.video_flow and self.video_flow.jobs.production and self.video_flow.allowed(user_id))):
+            if not self._photo_consent_current(user_id):
+                self._show_pd(user_id)
+                return
         account_id = self.adapter.ensure_account(user_id)
         balance = self.demo.commerce.balance(account_id).available
         originals = self.demo.commerce.entitlement_balance(account_id).available

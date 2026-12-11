@@ -226,12 +226,16 @@ class VideoOrders:
             file.write(clean)
         return key
 
-    def validate_real_source(self, key, proof):
+    def review_real_source(self, key, proof):
         path = self._file(key, ".jpg")
-        if permits(self.settings, proof, hashlib.sha256(path.read_bytes()).hexdigest()):
-            return True
+        digest = hashlib.sha256(path.read_bytes()).hexdigest()
+        policy = load_policy(self.settings)
+        subject = policy.get("reviewed_sources", {}).get(digest) if policy else None
+        approved = {**proof, "subject": subject, "source_basis": "reviewed_source"}
+        if permits(self.settings, approved, digest):
+            return approved
         path.unlink()  # A just-created private scratch copy, never the original.
-        return False
+        return None
 
     def create(self, user_id, kind, prompt, source_key, *, agreed_at,
                profile=DEFAULT_PROFILE, audio_mode="natural", voice_text="", transfer_consent=None):
@@ -260,7 +264,8 @@ class VideoOrders:
                 if not self._real_photo_allowed(con, user_id, transfer_consent, digest):
                     raise ValueError("Real photo release not authorized")
                 terms = REAL_TERMS_VERSION
-                keys = ("subject", "revision", "policy_sha256", "buyer_adult_at", "rights_at", "offer_revision")
+                keys = ("subject", "revision", "policy_sha256", "offer_revision")
+                keys += (("source_basis",) if "source_basis" in transfer_consent else ("buyer_adult_at", "rights_at"))
                 keys += (("pd_acceptance_id",) if self.production or self.settings.pd_consent_policy_sha256 else
                          ("processing_at", "transfer_at", "offer_at"))
                 proof = json.dumps({key: transfer_consent[key] for key in keys}, separators=(",", ":"))

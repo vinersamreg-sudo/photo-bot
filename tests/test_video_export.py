@@ -4,9 +4,33 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from app.video_export import VideoExportError, available, export_video, validate_final
 from app.video_profiles import PROFILES
+
+
+class AutomaticVideoAudioTests(unittest.TestCase):
+    def test_auto_export_preserves_audible_audio_but_allows_silence(self):
+        profile = PROFILES["wb-v1"]
+        for audio, filter_result, expected in (
+            (None, None, "-an"),
+            ({"codec_name": "aac"}, None, "-c:a"),
+            ({"codec_name": "aac"}, VideoExportError("audio_inaudible"), "-an"),
+        ):
+            with (
+                self.subTest(expected=expected, has_audio=bool(audio)),
+                patch("app.video_export._probe", return_value=({}, audio, 6)),
+                patch("app.video_export._audio_filter", side_effect=[filter_result]),
+                patch("app.video_export._run") as run,
+                patch("app.video_export.validate_final") as validate,
+            ):
+                out = Path("output.mp4")
+                export_video(Path("input.mp4"), out, profile, "auto")
+                args = run.call_args.args
+                self.assertIn(expected, args)
+                self.assertNotIn("-c:a" if expected == "-an" else "-an", args)
+                validate.assert_called_once_with(out, profile, "auto")
 
 
 @unittest.skipUnless(available(), "ffmpeg and ffprobe are required for offline export fixtures")
