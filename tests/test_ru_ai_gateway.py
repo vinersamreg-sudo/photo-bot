@@ -88,7 +88,8 @@ class RuAiGatewayTests(TestCase):
                "ROBOKASSA_PASSWORD2": "fixture-2", "PAYMENT_RESULT_URL": "https://example.test/result",
                "AI_GATEWAY_URL": "https://127.0.0.1", "AI_GATEWAY_PRODUCTION_APPROVED": "true"}
         settings = load_settings(environ=env)
-        self.assertFalse(settings.video_enabled or settings.video_provider_enabled or settings.video_production_pilot)
+        self.assertFalse(settings.video_enabled or settings.video_provider_enabled or settings.video_public_access
+                         or settings.video_allowed_user_ids)
         with patch("app.ai_gateway.RemoteImageProvider") as gateway:
             self.assertIs(select_image_provider(settings).provider, gateway.return_value)
             gateway.assert_called_once_with(settings)

@@ -20,8 +20,7 @@ from app.payment_webhook import PaymentWebhookServer
 from app.payments import build_payment_service
 from app.pd_consent import OFFER_REVISION, accept_offer, accepted, load_consent, record, revoke
 from app.video_export import VideoExportError
-from app.video_orders import ALERTS, CHECKOUTS, KINDS, SCHEMA, VideoCheckoutUnavailable, normalized_source
-from app.video_privacy import REAL_TERMS_VERSION
+from app.video_orders import ALERTS, CHECKOUTS, KINDS, SCHEMA, VideoCheckoutUnavailable
 from app.video_profiles import DEFAULT_PROFILE, PROFILE_CHOICES, PROFILES, generation_prompt, validate_audio
 from app.video_provider import GeminiOmni, VideoProviderError, VideoResult
 
@@ -65,128 +64,114 @@ class VideoPilotTests(unittest.TestCase):
         sig = hashlib.sha256(f"{amount}:{invoice}:fixture-two:Shp_order={token}".encode()).hexdigest()
         return {"InvId": str(invoice), "OutSum": amount, "Shp_order": token, "SignatureValue": sig}
 
-    def real_policy(self, reviewed=None, subject="self_adult", live=False):
-        offer_revision = OFFER_REVISION if live else "fixture-offer-v1"
-        policy = json.dumps({"revision": "fixture-v1", "recipient": "Fixture provider",
-                             "countries": "Fixture region", "processing_notice": "Fixture processing",
-                             "transfer_notice": "Fixture transfer", "withdrawal_contact": "Fixture contact",
-                             "offer_revision": offer_revision, "offer_notice": "Fixture offer",
-                             "subjects": [subject], "reviewed_sources": reviewed or {},
-                             "live_pilot_approved": live, "approval_reference": "test fixture"}).encode()
-        (self.settings.data_dir / "video-transfer-policy.json").write_bytes(policy)
-        digest = hashlib.sha256(policy).hexdigest()
-        self.jobs.settings = replace(self.settings, video_real_photo_policy_sha256=digest,
-                                     max_owner_user_ids=("test-owner",))
-        stamp = self.now.isoformat()
-        proof = {"revision": "fixture-v1", "policy_sha256": digest, "subject": subject,
-                "buyer_adult_at": stamp, "rights_at": stamp, "processing_at": stamp, "transfer_at": stamp,
-                "offer_revision": offer_revision, "offer_at": stamp}
-        if live:
-            data = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {
-                "gemini_video": {"name": "Fixture", "countries": ["DE"]},
-                "gemini_photo": {"name": "Fixture", "countries": ["DE"]},
-                "openai_photo": {"name": "Fixture", "countries": ["DE"]},
-            }}).encode()
-            (self.settings.data_dir / "pd-consent-policy.json").write_bytes(data)
-            self.jobs.settings = replace(self.jobs.settings, pd_consent_policy_sha256=hashlib.sha256(data).hexdigest())
-            unified = load_consent(self.jobs.settings)
-            record(self.db, "test-owner", unified, unified["sha256"], self.now)
-            accept_offer(self.db, "test-owner", offer_revision, self.now)
-            with self.db.read() as con:
-                proof["pd_acceptance_id"] = accepted(con, "test-owner", unified, "gemini_video")
-        return proof
-
-    def live_settings(self):
-        return replace(self.jobs.settings, app_env="production", robokassa_mode="production",
-                       robokassa_production_approved=True, video_production_pilot=True,
-                       max_owner_user_ids=("test-owner", "other-owner"), video_production_owner_user_id="test-owner",
+    def live_settings(self, *, approved=True):
+        data = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {
+            "gemini_video": {"name": "Fixture", "countries": ["DE"]},
+            "gemini_photo": {"name": "Fixture", "countries": ["DE"]},
+            "openai_photo": {"name": "Fixture", "countries": ["DE"]},
+        }}).encode()
+        (self.settings.data_dir / "pd-consent-policy.json").write_bytes(data)
+        return replace(self.settings, app_env="production", robokassa_mode="production",
+                       robokassa_production_approved=True, video_allowed_user_ids=("test-owner",),
+                       max_owner_user_ids=("test-owner", "other-owner"),
+                       pd_consent_policy_sha256=hashlib.sha256(data).hexdigest() if approved else "",
                        video_gateway_approved=True, ai_gateway_url="https://127.0.0.1",
                        ai_gateway_ca="fixture-ca", ai_gateway_cert="fixture-cert", ai_gateway_key="fixture-key",
-                       max_single_screen_ui_enabled=True,
-                       max_poll_observe_only=False, payment_webhook_enabled=True, payment_webhook_listener_enabled=True)
+                       max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+                       payment_webhook_enabled=True, payment_webhook_listener_enabled=True)
+
+    def proof(self, settings, actor="test-owner"):
+        policy = load_consent(settings)
+        record(self.db, actor, policy, policy["sha256"], self.now)
+        accept_offer(self.db, actor, OFFER_REVISION, self.now)
+        with self.db.read() as con:
+            return {"offer_revision": OFFER_REVISION,
+                    "pd_acceptance_id": accepted(con, actor, policy, "gemini_video")}
 
     def live_service(self, settings):
         service = build_payment_service(settings, self.db, clock=lambda: self.now)
         self.addCleanup(service.provider.close)
         return service
 
-    def test_live_pilot_is_owner_only_one_order_and_one_generation(self):
+    def fake_generation(self):
+        provider = Mock()
+        provider.generate.return_value = VideoResult(MP4, {}, 420000, 2500)
+        return provider, lambda source, target, _profile, _audio: target.write_bytes(source.read_bytes())
+
+    def test_live_multiple_orders_and_buyer_delivery_survive_stopping_sales(self):
         sandbox = self.order()
-        proof = self.real_policy(live=True)
-        live = self.live_settings()
+        live = replace(self.live_settings(), video_daily_budget_cents=180)
+        proof = self.proof(live)
         service = self.live_service(live)
         self.jobs = service.video
         self.assertTrue(self.jobs.production and self.jobs.live_access())
         self.assertIsNone(self.jobs.accept(self.signed(sandbox)))
         self.assertIsNone(self.jobs.checkout_job(sandbox["token"]))
         with self.assertRaises(ValueError):
-            self.order()  # No sandbox shortcut in production.
+            self.order()
         with self.db.transaction() as con:
             con.execute("INSERT INTO users(id,platform,platform_user_id,created_at) VALUES('u2','max','other-owner','now')")
+        other_proof = self.proof(live, "other-owner")
         key = self.jobs.save_source(self.source)
         with self.assertRaises(ValueError):
-            self.jobs.create("u2", "archive", "Fixture", key, agreed_at=self.now.isoformat(), transfer_consent=proof)
-        def place(_):
-            try:
-                return self.order(transfer_consent=proof)
-            except VideoCheckoutUnavailable:
-                return None
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            created = [row for row in pool.map(place, range(2)) if row is not None]
-        self.assertEqual(len(created), 1)
-        row = created[0]
-        fields = dict(self.jobs.form(row, "https://ravuna.ru").fields)
+            self.jobs.create("u2", "archive", "Fixture", key, agreed_at=self.now.isoformat(),
+                             transfer_consent=other_proof)
+        first = self.order(transfer_consent=proof)
+        Image.new("RGB", (410, 450), "red").save(self.source)
+        second = self.order(transfer_consent=proof)
+        self.assertNotEqual(first["input_sha256"], second["input_sha256"])
+        opened = self.live_service(replace(live, video_public_access=True)).video
+        third = opened.create("u2", "archive", "Fixture", key, agreed_at=self.now.isoformat(),
+                              transfer_consent=other_proof)
+        self.assertIsNone(self.jobs.owned("u2", first["token"]))
+        with self.assertRaises(ValueError):
+            self.jobs.form(third, "https://ravuna.ru")
+        fields = dict(opened.form(third, "https://ravuna.ru").fields)
         self.assertEqual(fields["OutSum"], "199.00")
         self.assertNotIn("IsTest", fields)
         self.assertEqual(json.loads(unquote_plus(fields["Receipt"]))["items"][0]["sum"], 199)
-        self.assertIsNone(self.jobs.owned("u2", row["token"]))
-        route = "/payments/robokassa/result"
-        listener = PaymentWebhookServer(service, "127.0.0.1", 0, route, on_paid=Mock())
-        listener.start()
-        self.addCleanup(listener.stop)
-        with httpx.Client(base_url=f"http://127.0.0.1:{listener.bound_port}", trust_env=False) as client:
-            form = client.get("/p/" + row["token"])
-            self.assertIn('name="OutSum" value="199.00"', form.text)
-            self.assertNotIn('name="IsTest"', form.text)
-            self.assertEqual(client.get("/payment/success/" + row["token"]).status_code, 200)
-            self.assertIsNone(self.jobs.claim())
-            self.assertEqual(client.post(route, data=self.signed(row, "149.00")).status_code, 400)
-            for _ in range(2):
-                self.assertEqual(client.post(route, data=self.signed(row)).text, f"OK{row['invoice_id']}")
-        listener.on_paid.assert_not_called()
-        no_sales = self.live_service(replace(live, video_enabled=False)).video
+        no_sales = self.live_service(replace(live, video_enabled=False, video_allowed_user_ids=())).video
         with self.assertRaises(ValueError):
-            no_sales.form(row, "https://ravuna.ru")
-        provider = Mock()
-        provider.generate.return_value = VideoResult(MP4, {}, 420000, 2500)
-        exporter = lambda source, target, _profile, _audio: target.write_bytes(source.read_bytes())
-        no_sales.generate_one(provider, exporter=exporter)
-        no_sales.recover()
-        no_sales.generate_one(provider, exporter=exporter)
-        provider.generate.assert_called_once()
+            no_sales.form(first, "https://ravuna.ru")
+        for row in (first, second, third):
+            for _ in range(2):
+                self.assertEqual(no_sales.accept(self.signed(row)), (200, f"OK{row['invoice_id']}"))
+        provider, exporter = self.fake_generation()
         transport = Mock(return_value="fixture-delivery")
-        no_sales.deliver_one(transport)
-        no_sales.deliver_one(transport)
-        self.assertEqual(transport.call_args.args[0], "test-owner")
-        transport.assert_called_once()
-        self.now += timedelta(days=1)
-        self.jobs = self.live_service(live).video
-        self.assertIsNone(place(None))
-        with self.assertRaises(VideoCheckoutUnavailable):
-            self.jobs.renew("u", row["token"])
+        for _ in range(4):
+            no_sales.generate_one(provider, exporter=exporter)
+            no_sales.deliver_one(transport)
+        self.assertEqual(provider.generate.call_count, 3)
+        self.assertEqual([x.args[0] for x in transport.call_args_list].count("test-owner"), 2)
+        self.assertEqual([x.args[0] for x in transport.call_args_list].count("other-owner"), 1)
         stats = AdminJournal(self.settings.database_path, self.base).video_summary()
-        self.assertEqual((stats["live"], stats["gross"], stats["payments"], stats["metered"]), (True, 19900, 1, 420000))
+        self.assertEqual((stats["live"], stats["gross"], stats["payments"], stats["metered"]),
+                         (True, 59700, 3, 1260000))
         with self.db.read() as con:
             self.assertEqual(con.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
             self.assertEqual(con.execute("SELECT COUNT(*) FROM continuation_pack_grants").fetchone()[0], 0)
+        self.now += timedelta(days=1)
+        self.jobs = self.live_service(live).video
+        self.assertTrue(self.order(transfer_consent=proof))
 
-    def test_live_pilot_preserves_late_signed_payment_after_disabling_every_video_flag(self):
-        proof = self.real_policy(live=True)
+    def test_paid_expired_fulfillment_goes_to_support_without_new_charge(self):
         live = self.live_settings()
         self.jobs = self.live_service(live).video
-        row = self.order(transfer_consent=proof)
-        stopped = self.live_service(replace(live, video_enabled=False, video_production_pilot=False,
-                                            video_provider_enabled=False, video_real_photo_policy_sha256="")).video
+        row = self.order(transfer_consent=self.proof(live))
+        self.jobs.accept(self.signed(row))
+        self.now += timedelta(hours=25)
+        provider, exporter = self.fake_generation()
+        self.jobs.generate_one(provider, exporter=exporter)
+        provider.generate.assert_not_called()
+        self.assertEqual(self.jobs.row(invoice=row["invoice_id"])["reason"], "fulfillment_timeout")
+        self.assertTrue(self.jobs.mark_manual_refund(row["invoice_id"], "provider-confirmed full refund"))
+
+    def test_live_late_payment_retained_when_all_video_flags_are_off(self):
+        live = self.live_settings()
+        self.jobs = self.live_service(live).video
+        row = self.order(transfer_consent=self.proof(live))
+        stopped = self.live_service(replace(live, video_enabled=False, video_provider_enabled=False,
+                                            pd_consent_policy_sha256="", video_allowed_user_ids=())).video
         self.assertTrue(stopped.production)
         with self.assertRaises(ValueError):
             stopped.form(row, "https://ravuna.ru")
@@ -197,15 +182,14 @@ class VideoPilotTests(unittest.TestCase):
         self.assertTrue(state["paid_at"])
         self.assertIsNone(stopped.claim())
 
-    def test_live_pilot_no_provision_with_unconfirmed_transfer_rules(self):
-        self.real_policy(live=False)
-        service = build_payment_service(self.live_settings(), Database(self.base / "fresh.sqlite3"))
+    def test_no_provision_without_approved_unified_policy(self):
+        service = build_payment_service(self.live_settings(approved=False), Database(self.base / "fresh.sqlite3"))
         self.addCleanup(service.provider.close)
         self.assertIsNone(service.video)
 
     def test_global_withdrawal_blocks_egress_and_reacceptance_does_not_restart_old_order(self):
-        proof = self.real_policy(live=True)
         live = self.live_settings()
+        proof = self.proof(live)
         self.jobs = self.live_service(live).video
         row = self.order(transfer_consent=proof)
         self.assertEqual(self.jobs.accept(self.signed(row)), (200, f"OK{row['invoice_id']}"))
@@ -213,72 +197,96 @@ class VideoPilotTests(unittest.TestCase):
             self.assertEqual(accepted(con, "test-owner", load_consent(live), "openai_photo"),
                              proof["pd_acceptance_id"])
         revoke(self.db, "test-owner", self.now)
-        policy = load_consent(live)
-        self.assertTrue(record(self.db, "test-owner", policy, policy["sha256"], self.now))
+        self.proof(live)
         provider = Mock()
         self.jobs.generate_one(provider)
         provider.generate.assert_not_called()
         self.assertEqual(self.jobs.row(invoice=row["invoice_id"])["state"], "review")
 
-    def test_real_photo_checkout_requires_all_consents_and_reviewed_guardian_source(self):
-        # No real image: exercise the real-photo path with a synthetic fixture.
-        key = self.jobs.save_source(self.source)
-        digest = hashlib.sha256(normalized_source(self.source)).hexdigest()
-        self.assertEqual(digest, hashlib.sha256(self.jobs._file(key, ".jpg").read_bytes()).hexdigest())
-        proof = self.real_policy(subject="guardian")
-        def place(consent):
-            return self.jobs.create("u", "archive", "Fixture", key, agreed_at=self.now.isoformat(),
-                                    transfer_consent=consent)
+    def test_live_cancel_late_payment_refund_and_link_renewal(self):
+        live = self.live_settings()
+        self.jobs = self.live_service(live).video
+        proof = self.proof(live)
+        old = self.order(transfer_consent=proof)
+        self.assertFalse(self.jobs.cancel("other", old["token"]))
+        self.assertTrue(self.jobs.cancel("u", old["token"]))
         with self.assertRaises(ValueError):
-            place(proof)
-        proof = self.real_policy({digest: "guardian"}, subject="guardian")
-        for field in ("buyer_adult_at", "rights_at", "processing_at", "transfer_at", "offer_at"):
-            incomplete = dict(proof)
-            incomplete.pop(field)
-            with self.assertRaises(ValueError):
-                place(incomplete)
-        row = place(proof)
-        self.assertEqual(row["terms_version"], REAL_TERMS_VERSION)
-        self.assertEqual(json.loads(row["transfer_consent"]), proof)
-        self.assertEqual(dict(self.jobs.form(row, "https://ravuna.ru").fields)["OutSum"], "199.00")
-        self.assertFalse(self.jobs.revoke_transfer("other", row["token"]))
-        self.assertTrue(self.jobs.revoke_transfer("u", row["token"]))
+            self.jobs.form(old, "https://ravuna.ru")
+        with self.assertRaises(VideoCheckoutUnavailable):
+            self.jobs.renew("u", old["token"])
+        original = self.order(transfer_consent=proof)
+        self.assertEqual(self.jobs.accept(self.signed(old))[0], 200)
+        self.assertEqual(self.jobs.row(invoice=old["invoice_id"])["reason"], "cancelled_order_paid")
+        self.assertTrue(self.jobs.mark_manual_refund(old["invoice_id"], "manual fixture receipt"))
+        self.now += timedelta(minutes=31)
+        renewed = self.jobs.renew("u", original["token"])
+        self.assertNotEqual(original["invoice_id"], renewed["invoice_id"])
+        self.assertEqual(self.jobs.renew("u", original["token"])["invoice_id"], renewed["invoice_id"])
         with self.assertRaises(ValueError):
-            self.jobs.form(row, "https://ravuna.ru")
-        self.assertEqual(self.jobs.accept(self.signed(row)), (200, f"OK{row['invoice_id']}"))
-        self.assertEqual(self.jobs.accept(self.signed(row)), (200, f"OK{row['invoice_id']}"))
-        order = self.jobs.row(invoice=row["invoice_id"])
-        self.assertTrue(order["paid_at"])
-        self.assertEqual((order["state"], order["reason"]), ("review", "transfer_blocked"))
-        provider = Mock()
-        self.jobs.generate_one(provider, exporter=Mock())
-        provider.generate.assert_not_called()
+            self.jobs.form(original, "https://ravuna.ru")
+        for row in (original, renewed, original, renewed):
+            self.assertEqual(self.jobs.accept(self.signed(row))[0], 200)
+        provider, exporter = self.fake_generation()
+        for _ in range(2):
+            self.jobs.generate_one(provider, exporter=exporter)
+        provider.generate.assert_called_once()
+        self.assertEqual(self.jobs.row(invoice=renewed["invoice_id"])["paid_invoice_id"], original["invoice_id"])
+        self.assertTrue(self.jobs.mark_manual_refund(renewed["invoice_id"], "manual duplicate refund"))
 
-    def test_real_photo_rechecks_pinned_policy_before_gemini(self):
-        proof = self.real_policy()
-        row = self.order(transfer_consent=proof)
+    def test_unknown_charge_and_worker_restart_do_not_block_other_live_orders(self):
+        live = replace(self.live_settings(), video_daily_budget_cents=120)
+        self.jobs = self.live_service(live).video
+        proof = self.proof(live)
+        first, second = [self.order(transfer_consent=proof) for _ in range(2)]
+        for row in (first, second):
+            self.jobs.accept(self.signed(row))
+            self.now += timedelta(milliseconds=1)
+        provider, exporter = self.fake_generation()
+        provider.generate.side_effect = [VideoProviderError("provider_timeout", unknown=True), provider.generate.return_value]
+        self.jobs.generate_one(provider, exporter=exporter)
+        self.jobs = self.live_service(live).video
+        self.jobs.recover()
+        self.jobs.generate_one(provider, exporter=exporter)
+        self.jobs.generate_one(provider, exporter=exporter)
+        self.assertEqual(provider.generate.call_count, 2)
+        self.assertEqual(self.jobs.row(invoice=first["invoice_id"])["state"], "review")
+        self.assertEqual(self.jobs.row(invoice=second["invoice_id"])["state"], "generated")
+        with self.assertRaises(VideoCheckoutUnavailable):
+            self.order(transfer_consent=proof)
+        self.now += timedelta(days=1)
+        self.assertTrue(self.order(transfer_consent=proof))
+
+    def test_legacy_slot_migrates_without_changing_checkout_or_sandbox_partition(self):
+        self.jobs.settings = replace(self.settings, video_daily_budget_cents=120)
+        legacy_live, legacy_test = self.order(), self.order()
+        with self.db.transaction() as con:
+            con.execute("DROP INDEX idx_video_jobs_environment")
+            con.execute("ALTER TABLE video_jobs DROP COLUMN environment")
+            con.execute("ALTER TABLE video_jobs ADD COLUMN live_pilot_slot INTEGER CHECK(live_pilot_slot IS NULL OR live_pilot_slot=1)")
+            con.execute("UPDATE video_jobs SET live_pilot_slot=1 WHERE id=?", (legacy_live["id"],))
+            con.execute("CREATE UNIQUE INDEX idx_video_live_pilot_slot ON video_jobs(live_pilot_slot)")
+        live = replace(self.live_settings(), video_daily_budget_cents=120)
+        self.jobs = self.live_service(live).video
+        self.assertEqual(self.jobs.row(invoice=legacy_live["invoice_id"])["environment"], "live")
+        self.assertIsNone(self.jobs.row(invoice=legacy_test["invoice_id"]))
+        self.assertEqual(self.pay.video.row(invoice=legacy_test["invoice_id"])["environment"], "sandbox")
+        with self.db.read() as con:
+            self.assertNotIn("live_pilot_slot", {r[1] for r in con.execute("PRAGMA table_info(video_jobs)")})
+            self.assertEqual(con.execute("PRAGMA foreign_key_check").fetchall(), [])
+        proof = self.proof(live)
+        self.assertTrue(self.order(transfer_consent=proof))
+
+    def test_tampered_unified_policy_blocks_queued_real_photo(self):
+        live = self.live_settings()
+        self.jobs = self.live_service(live).video
+        row = self.order(transfer_consent=self.proof(live))
         self.assertEqual(self.jobs.accept(self.signed(row))[0], 200)
-        self.assertEqual(self.jobs.row(invoice=row["invoice_id"])["state"], "queued")
-        policy = self.settings.data_dir / "video-transfer-policy.json"
+        policy = self.settings.data_dir / "pd-consent-policy.json"
         policy.write_bytes(policy.read_bytes() + b"\n")
         provider = Mock()
         self.jobs.generate_one(provider, exporter=Mock())
         provider.generate.assert_not_called()
         self.assertEqual(self.jobs.row(invoice=row["invoice_id"])["state"], "review")
-
-    def test_real_photo_runs_once_with_valid_consent_and_resulturl(self):
-        proof = self.real_policy()
-        row = self.order(transfer_consent=proof)
-        provider = Mock()
-        provider.generate.return_value = VideoResult(MP4, {}, 420000, 2500)
-        exporter = lambda source, target, _profile, _audio: target.write_bytes(source.read_bytes())
-        self.jobs.generate_one(provider, exporter=exporter)
-        provider.generate.assert_not_called()
-        for _ in range(2):
-            self.assertEqual(self.jobs.accept(self.signed(row))[0], 200)
-            self.jobs.generate_one(provider, exporter=exporter)
-        provider.generate.assert_called_once()
-        self.assertEqual(self.jobs.row(invoice=row["invoice_id"])["state"], "generated")
 
     def test_production_and_disabled_mount_nothing(self):
         for s in (replace(self.settings, app_env="production"),

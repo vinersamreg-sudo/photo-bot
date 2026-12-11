@@ -94,11 +94,10 @@ class Settings:
     robokassa_payment_methods: tuple[str, ...] = ()
     video_enabled: bool = False
     video_provider_enabled: bool = False
-    video_production_pilot: bool = False
-    video_production_owner_user_id: str = ""
+    video_allowed_user_ids: tuple[str, ...] = ()
+    video_public_access: bool = False
     video_gemini_api_key: str = field(default="", repr=False)
     video_gateway_approved: bool = False
-    video_real_photo_policy_sha256: str = ""
     pd_consent_policy_sha256: str = ""
     pd_photo_rollout: bool = False
     video_daily_budget_cents: int = 0
@@ -523,11 +522,11 @@ def load_settings(
     return Settings(
         video_enabled=_boolean(values, "RAVUNA_VIDEO_ENABLED", False),
         video_provider_enabled=_boolean(values, "RAVUNA_VIDEO_PROVIDER_ENABLED", False),
-        video_production_pilot=_boolean(values, "RAVUNA_VIDEO_PRODUCTION_PILOT", False),
-        video_production_owner_user_id=values.get("RAVUNA_VIDEO_PRODUCTION_OWNER_USER_ID", "").strip(),
+        video_allowed_user_ids=tuple(dict.fromkeys(
+            item.strip() for item in values.get("RAVUNA_VIDEO_ALLOWED_USER_IDS", "").split(",") if item.strip())),
+        video_public_access=_boolean(values, "RAVUNA_VIDEO_PUBLIC_ACCESS", False),
         video_gemini_api_key=values.get("RAVUNA_VIDEO_GEMINI_API_KEY", "").strip(),
         video_gateway_approved=_boolean(values, "RAVUNA_VIDEO_GATEWAY_APPROVED", False),
-        video_real_photo_policy_sha256=values.get("RAVUNA_VIDEO_REAL_PHOTO_POLICY_SHA256", "").strip(),
         pd_consent_policy_sha256=values.get("RAVUNA_PDN_POLICY_SHA256", "").strip(),
         pd_photo_rollout=_boolean(values, "RAVUNA_PDN_PHOTO_ROLLOUT", False),
         video_daily_budget_cents=max(0, int(values.get("RAVUNA_VIDEO_DAILY_BUDGET_CENTS", "0") or "0")),

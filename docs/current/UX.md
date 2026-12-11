@@ -35,12 +35,12 @@ For the unified photo/video rollout, one screen has two independent actions:
 “Принимаю оферту” and “Даю согласие на обработку ПДн”. The policy is a
 reference, not a third action. A completed step is not asked again for the
 same revision; switching between scopes already covered by the consent does
-not invalidate it. In the closed owner-only video pilot the ordinary photo
-path remains unchanged for everyone else. For video: choose a scenario,
+not invalidate it. Limiting the video audience does not change the ordinary
+photo path for other clients. For video: choose a scenario,
 attach one photo, send one brief (scene and optional audio), then pay 199 ₽.
 There is no subject, rights, audio or format questionnaire. The upload
-instruction reminds the user to have rights; the pilot checks the exact
-source against the approved private record before offering checkout.
+instruction reminds the buyer to have rights. The server checks the current
+consent and sale authorization without asking for a photo classification.
 
 - With `MAX_SINGLE_SCREEN_UI_ENABLED=true`, each MAX dialog has one bot-owned
   active UI message. Menu callbacks replace its text, media and keyboard with

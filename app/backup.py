@@ -404,9 +404,12 @@ class BackupManager:
     @staticmethod
     def _video_jobs(snapshot: Path) -> dict[str, str]:
         with closing(sqlite3.connect(f"{snapshot.resolve().as_uri()}?mode=ro", uri=True)) as db:
-            if not any(row[1] == "live_pilot_slot" for row in db.execute("PRAGMA table_info(video_jobs)")):
-                return {}
-            return dict(db.execute("SELECT id,state FROM video_jobs WHERE live_pilot_slot=1"))
+            fields = {row[1] for row in db.execute("PRAGMA table_info(video_jobs)")}
+            if "environment" in fields:
+                return dict(db.execute("SELECT id,state FROM video_jobs WHERE environment='live'"))
+            if "live_pilot_slot" in fields:  # Existing v2 archives.
+                return dict(db.execute("SELECT id,state FROM video_jobs WHERE live_pilot_slot=1"))
+            return {}
 
     @classmethod
     def _check_video_files(cls, snapshot: Path, names: set[str], included: bool) -> int:
@@ -414,7 +417,7 @@ class BackupManager:
         for name in names:
             match = VIDEO_MEDIA.fullmatch(name)
             if not match or match[1] not in jobs:
-                raise BackupError("Recovery video member does not belong to a live pilot job")
+                raise BackupError("Recovery video member does not belong to a live order")
         for key, state in jobs.items():
             if state in {"queued", "running"} and key + ".jpg" not in names:
                 raise BackupError("Recovery is missing the paid video source")
@@ -469,6 +472,17 @@ class BackupManager:
                 archive += entry.st_size
             # tar/PAX headers, padding and manifest entries.
             archive += 8192 + 4 * len(os.fsencode(path))
+        if self.video_dir.is_symlink():
+            raise BackupError("Private video storage contains an unsupported symlink")
+        if self.video_dir.is_dir():
+            for path in self.video_dir.iterdir():
+                if not VIDEO_MEDIA.fullmatch(path.name):
+                    continue
+                entry = path.lstat()
+                if not stat.S_ISREG(entry.st_mode):
+                    raise BackupError("Recovery video media contains an unsupported file type")
+                archive += entry.st_size + 8192 + 4 * len(os.fsencode(path))
+                largest = max(largest, entry.st_size)
         archive += archive // 100
         scratch = 2 * db + largest + 16 * 1024**2
         required = archive + scratch + DAILY_FREE_SPACE_MARGIN

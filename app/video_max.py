@@ -1,4 +1,4 @@
-"""MAX sandbox pilot: source/brief, one checkout and in-chat MP4 delivery."""
+"""MAX video orders: source/brief, checkout and in-chat delivery."""
 
 from __future__ import annotations
 
@@ -11,10 +11,9 @@ from app.max_adapter import Button
 from app.max_ui_shell import parse_versioned_action
 from app.max_transport import MaxTransportError
 from app.pd_consent import (
-    OFFER_REVISION, OFFER_URL, accept_document, accepted, document_choices, load_consent, offer_accepted,
+    OFFER_REVISION, OFFER_URL, accept_document, accepted, document_choices, offer_accepted, video_consent,
 )
-from app.video_orders import KINDS, MAX_INPUT_BYTES, TERMS_VERSION, VideoCheckoutUnavailable
-from app.video_privacy import REAL_TERMS_VERSION, load_policy, pilot_owner
+from app.video_orders import KINDS, MAX_INPUT_BYTES, REAL_TERMS_VERSION, TERMS_VERSION, VideoCheckoutUnavailable
 from app.video_profiles import AUDIO_LABELS, DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES, price_label
 from app.video_provider import GeminiOmni, RemoteGeminiOmni
 
@@ -39,7 +38,7 @@ class VideoFlow:
     def allowed(self, actor):
         s = self.app.settings
         if self.jobs and self.jobs.production:
-            return bool(s.video_enabled and actor == pilot_owner(s) and self.jobs.live_access())
+            return self.jobs.sales_allowed(actor)
         return bool(self.jobs and s.video_enabled and actor in s.max_owner_user_ids
                     and s.max_single_screen_ui_enabled and s.payments_enabled
                     and s.payment_webhook_enabled and s.payment_webhook_listener_enabled
@@ -56,8 +55,9 @@ class VideoFlow:
         if event.recipient_chat_type not in {None, "dialog"}:
             return is_video_action  # Suppress old or forged video callbacks.
         current = self.app.ui.current(actor)
-        if not self.allowed(actor):
-            if (event.event_type == "message_created" and event.image_url and current
+        history_action = action == "video:orders" or action.startswith(("video:status:", "video:revoke:", "video:cancel:"))
+        if not self.allowed(actor) and not (self.jobs and is_video_action and history_action):
+            if (event.event_type == "message_created" and (event.image_url or (event.text or "").strip().lower() not in {"/start", "старт"}) and current
                     and current.chat_id == event.chat_id and current.screen.startswith("video_")):
                 self.app.transport.send_message(actor, "Видеозаказ сейчас недоступен. Фото не обработано.", ())
                 return True
@@ -121,7 +121,7 @@ class VideoFlow:
                       (*[Button(title, "video:kind:" + code) for code, (title, _) in KINDS.items()],
                        Button("Мои заказы видео", "video:orders")),
                       "menu")
-        elif action == "video:orders" and current_step == "video_menu":
+        elif action == "video:orders":
             orders = self.jobs.recent(dialog.user_id)
             self.send(actor, "Последние заказы видео" if orders else "У вас пока нет заказов на видео.",
                       tuple(Button((KINDS.get(row["kind"], ("Видео для маркетплейса",))[0])
@@ -136,8 +136,8 @@ class VideoFlow:
                 return True
             self._profile(actor, dialog, kind, PROFILE_CHOICES.get(kind, (DEFAULT_PROFILE,))[0])
         elif action.startswith("video:doc:") and current_step == "video_pd":
-            policy = load_consent(self.app.settings)
-            if (self._matching_policy(context) and policy and "gemini_video" in policy["scopes"]
+            policy = self._matching_policy(context)
+            if (policy
                     and accept_document(self.app.database, actor, policy,
                                         action.removeprefix("video:doc:"), self.jobs.clock())):
                 self._unified_source(actor, dialog, context, policy)
@@ -169,6 +169,12 @@ class VideoFlow:
             row = self.jobs.owned(dialog.user_id, token)
             if row:
                 self._present_order(actor, row)
+        elif action.startswith("video:cancel:") and current_step == "video_order":
+            token = action.rsplit(":", 1)[-1]
+            self.jobs.cancel(dialog.user_id, token)
+            row = self.jobs.owned(dialog.user_id, token)
+            if row:
+                self._present_order(actor, row)
         elif action.startswith("video:revoke:") and current_step == "video_order":
             token = action.rsplit(":", 1)[-1]
             if self.jobs.revoke_transfer(dialog.user_id, token):
@@ -183,8 +189,8 @@ class VideoFlow:
                   (Button("К сценариям", "video:menu"),), "error")
 
     def _matching_policy(self, context):
-        policy = load_policy(self.app.settings)
-        if not policy or context.get("consent", {}).get("policy_sha256") != policy["sha256"]:
+        policy = video_consent(self.app.settings)
+        if not policy or context.get("policy_sha256") != policy["sha256"]:
             return None
         return policy
 
@@ -216,7 +222,7 @@ class VideoFlow:
         if context.get("terms") != REAL_TERMS_VERSION or not self._matching_policy(context):
             return False
         acceptance_id = proof.get("pd_acceptance_id")
-        return bool(acceptance_id and self._pd_acceptance(actor, load_consent(self.app.settings)) == acceptance_id)
+        return bool(acceptance_id and self._pd_acceptance(actor, self._matching_policy(context)) == acceptance_id)
 
     def _source_step(self, actor, dialog, context):
         if not dialog.user_id or context.get("kind") not in KINDS or not self._source_step_allowed(actor, context):
@@ -232,7 +238,7 @@ class VideoFlow:
                 AND v.unlock_status='unlocked' AND v.original_path IS NOT NULL
                 ORDER BY v.created_at DESC LIMIT 5""", (dialog.user_id,)).fetchall()
         buttons = tuple(Button((row["title"] or "Работа")[:45], "video:work:" + row["id"]) for row in choices)
-        upload = "Прикрепите одно фото. Загружайте только материалы, которые вправе использовать."
+        upload = "Прикрепите одно фото, на использование которого у вас есть необходимые права и согласия."
         if choices:
             upload += " Можно выбрать работу с открытым оригиналом."
         self.send(actor, opening + upload, buttons, "source", context)
@@ -249,14 +255,12 @@ class VideoFlow:
                     actor, demo, f"Синтетический пример. Одно видео — {price_label()}.")
             except MaxTransportError:
                 LOG.info("Video demo temporarily unavailable")
-        policy = load_policy(self.app.settings)
-        unified = load_consent(self.app.settings)
+        unified = video_consent(self.app.settings) if self.jobs.production else None
         opening = f"{title} · {price_label()}\n{PROFILES[profile].description}\n\n{desc}\n\n"
         context = {"kind": kind, "profile": profile, "opening": opening}
-        if policy and policy["offer_revision"] == OFFER_REVISION and unified and "gemini_video" in unified["scopes"]:
-            self._unified_source(actor, dialog, {**context,
-                "consent": {"policy_sha256": policy["sha256"], "revision": policy["revision"],
-                            "offer_revision": policy["offer_revision"]}}, unified)
+        if unified:
+            self._unified_source(actor, dialog, {**context, "policy_sha256": unified["sha256"],
+                "consent": {"offer_revision": OFFER_REVISION}}, unified)
         elif not self.jobs.production:
             self._source_step(actor, dialog, {**context, "terms": TERMS_VERSION,
                                                "agreed": self.jobs.clock().isoformat()})
@@ -264,13 +268,6 @@ class VideoFlow:
             self.send(actor, "Условия видеозаказа сейчас недоступны.", (), "error")
 
     def _brief(self, actor, context, source):
-        if context.get("terms") == REAL_TERMS_VERSION:
-            proof = self.jobs.review_real_source(source, context["consent"])
-            if not proof:
-                self.send(actor, "Это фото пока не допущено к обработке. Прикрепите другое фото: оплата не открыта.",
-                          (), "source", context)
-                return
-            context = {**context, "consent": proof}
         self.send(actor, VIDEO_BRIEF, (), "brief", {**context, "source": source})
 
     def _checkout(self, actor, dialog, context, prompt):
@@ -288,9 +285,7 @@ class VideoFlow:
                                    agreed_at=context.get("agreed"), profile=profile, audio_mode="auto",
                                    transfer_consent=context.get("consent"))
         except VideoCheckoutUnavailable:
-            reason = ("В закрытом пилоте доступен один заказ в пределах подтверждённого бюджета. Оплата не открыта."
-                      if self.jobs.production else "Сейчас нет свободного бюджета на новое видео. Оплата не открыта.")
-            self.send(actor, reason, (), "brief", context)
+            self.send(actor, "Сейчас нет свободного бюджета на новое видео. Оплата не открыта.", (), "brief", context)
             return
         self._present_order(actor, row)
 
@@ -301,6 +296,11 @@ class VideoFlow:
         if row["terms_version"] == REAL_TERMS_VERSION and not row["transfer_revoked_at"]:
             controls += (Button("Остановить обработку этого заказа", "video:revoke:" + token),)
         if not row["paid_at"]:
+            if row["cancelled_at"]:
+                actions = (Button("Новый видеозаказ", "video:menu"),) if self.allowed(actor) else ()
+                self.send(actor, "Заказ отменён. Если деньги списались, не платите повторно.", (check, *actions), "order")
+                return
+            controls += (Button("Отменить заказ", "video:cancel:" + token),)
             if row["price_minor"] != PRICE_MINOR:
                 self.send(actor, f"Старый счёт больше не открывается. Если деньги списались, не платите повторно. "
                           f"Если оплаты не было, можно создать новый заказ за {price_label()}.",
@@ -308,7 +308,7 @@ class VideoFlow:
                 return
             expired = row["expires_at"] <= self.jobs.clock().isoformat()
             transfer_allowed = self.jobs.transfer_allowed(row)
-            active = (transfer_allowed and not expired and not row["source_purged_at"]
+            active = (self.allowed(actor) and transfer_allowed and not expired and not row["source_purged_at"]
                       and self.app.settings.video_provider_enabled and self.jobs.can_export(row["profile"]))
             buttons = (Button(f"Оплатить {price_label(row['price_minor'])}",
                               self.app.payments._public_origin() + "/p/" + token), *controls)
@@ -317,13 +317,13 @@ class VideoFlow:
                 if row["terms_version"] == REAL_TERMS_VERSION:
                     buttons += (Button("Публичная оферта", OFFER_URL),)
                 self.send(actor, f"{summary}\nРазовая оплата, не подписка. "
-                          "После подтверждения оплаты видео запустится автоматически.", buttons, "order")
+                          "После оплаты подготовим видео в течение 24 часов.", buttons, "order")
             else:
                 message = "Ссылка недоступна. Если деньги списались, не платите повторно."
                 if row["source_purged_at"]:
                     message += " Для нового заказа загрузите фото заново."
                 actions = controls
-                if (not self.jobs.production and transfer_allowed and expired and not row["source_purged_at"]
+                if (self.allowed(actor) and transfer_allowed and expired and not row["source_purged_at"]
                         and self.app.settings.video_provider_enabled):
                     actions += (Button("Обновить ссылку, если не платили", "video:renew:" + token),)
                 if renew_failed:
@@ -360,8 +360,8 @@ class VideoWorker:
         adapter = None
         if s.video_provider_enabled and self.jobs.provider_configured():
             adapter = RemoteGeminiOmni(s) if self.jobs.production else GeminiOmni(s.gemini_api_key)
-        owner = pilot_owner(s) if self.jobs.production else min(s.max_owner_user_ids, default=None)
-        label = "закрытый пилот" if self.jobs.production else "песочница"
+        owner = next(iter(s.max_owner_user_ids), None)
+        label = "заказы" if self.jobs.production else "песочница"
         next_retention = 0.0
         while not self.stop_event.is_set():
             try:

@@ -1,26 +1,17 @@
 """Reconcile a video entry locally, without a provider call."""
 import argparse
-import hashlib
 from getpass import getpass
-from pathlib import Path
 
 from app.config import load_settings
 from app.database import Database
 from app.payments import build_payment_service
-from app.video_orders import normalized_source
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("status", "recover-local", "record-confirmed-refund", "source-digest"))
-    parser.add_argument("target", help="Invoice number or private source file for source-digest")
+    parser.add_argument("action", choices=("status", "recover-local", "record-confirmed-refund"))
+    parser.add_argument("target", help="Invoice number")
     args = parser.parse_args()
-    if args.action == "source-digest":
-        try:
-            print(hashlib.sha256(normalized_source(Path(args.target))).hexdigest())
-        except (OSError, ValueError):
-            parser.exit(2, "Unable to read or normalize the source.\n")
-        return
     try:
         invoice = int(args.target)
     except ValueError:

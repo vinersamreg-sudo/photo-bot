@@ -244,64 +244,45 @@ Never `git reset --hard` production state. Restore source from a known artifact/
 retain `.env` and mutable data, restart the single service and run the same health
 gates. Schema rollback requires a separate migration/restore plan.
 
-## Closed Ravuna Video pilot — prepared; not a release authorization
+## Ravuna Video release and restricted audience
 
-1. Require approved legal and provider conditions from the private release
-   checklist, then a separate owner GO. Validate the existing VPS, merchant
-   and ResultURL unchanged. Use the exact merged SHA with green CI. Rehearse
-   the additive video schema on a private SQLite copy and verify a restorable
-   DB/media backup, unchanged photo ledgers and FFmpeg/ffprobe on the service PATH.
-   Preserve the VDSina `AI_GATEWAY_PRODUCTION_APPROVED` route to the existing
-   private mTLS OpenAI gateway with video off. Do not copy a generic environment
-   or assume the historic GitHub deploy alias is the active data host.
-2. Deploy with video switches off. Compare actual runtime flags, SQLite,
-   ordinary photo flows and ResultURL health. The bot deploy preserves the
-   private Admin Journal module; under the same GO stage its exact matching
-   `app/admin_journal.py` separately, preserve the prior module, restart only
-   `ravuna-admin-journal.service` and verify `/video` over the existing SSH
-   tunnel (404 before data exists is expected). Do not expose it in nginx.
-3. Configure the pinned policy and explicitly authorized MAX owner, video
-   credential and spend reserve as a separate guarded environment change.
-   Do not change the live MAX token, photo provider or Robokassa mode/settings.
-   Enable only the closed pilot. The owner performs one 199 ₽ purchase with the
-   agreed photo, no automatic retry: reconcile its receipt and signed ResultURL,
-   MP4 in the same dialog, private admin totals and unchanged photo balances.
-   Replay callbacks only on a test fixture.
-4. To stop new orders, turn off `RAVUNA_VIDEO_ENABLED`; to stop new Gemini
-   attempts, turn off `RAVUNA_VIDEO_PROVIDER_ENABLED` or the pilot flag. Keep
-   the video-capable receiver mounted for late ResultURL, keep the bound owner
-   for delivery of a result already made, and reconcile failures manually.
-   Never clear the one-order slot or roll back the database/ledger. An older
-   version without the video callback can only be used after reconciliation or
-   with a compatible receiver for outstanding video invoices.
+1. Deploy the green exact canonical SHA to active VDSina, video sales off.
+   Rehearse the SQLite migration on a private copy and verify an existing
+   recovery point. The migration maps the old slot to `environment` and
+   drops the former unique limit in one transaction. Checkout IDs, media,
+   ledgers and environments are preserved. Update v2 backup and recovery
+   readers before new commercial video jobs; current readers accept old
+   v1/v2 archives. The legacy media directory name remains compatible.
+2. Keep the existing photo route, merchant, and ResultURL unchanged. Verify
+   the private admin journal's matching module, HTTP health, MAX polling,
+   SQLite and the signed payment fixture. No live test payment or paid
+   generation is implied.
+3. Before activation, publish the approved offer 1.5, privacy policy and
+   unified consent. Stage the verified consent manifest as described in
+   [Payments](PAYMENTS.md). Keep `RAVUNA_PDN_PHOTO_ROLLOUT=false` for the
+   limited video rollout. Configure one existing owner MAX ID in
+   `RAVUNA_VIDEO_ALLOWED_USER_IDS`, with `RAVUNA_VIDEO_PUBLIC_ACCESS=false`.
+   Confirm applicable processor conditions and the audience age rules;
+   do not reuse draft or fixture values. No photo digest allowlist is used.
+4. Production only uses the current private mTLS/WireGuard gateway. The
+   protected Gemini key and durable operation journal stay on Hetzner;
+   no public nginx path, direct fallback, reroute or automatic paid replay.
+   Until actual activation, leave the gateway generation state disabled
+   and the local video sales/provider flags off. On activation use the
+   approved route and a bounded spend budget. Verify the owner sees the
+   normal sales flow and outsiders do not, without paying as the owner.
+5. Turn off `RAVUNA_VIDEO_ENABLED` to stop new sales and renewals only.
+   Existing signed callbacks, paid jobs and delivery to the original MAX
+   buyer remain supported independently of the audience. To also stop
+   upstream generation, disable `RAVUNA_VIDEO_PROVIDER_ENABLED`; do not
+   remove the existing gateway operation journal. Reconcile unresolved
+   paid orders locally or confirm a manual refund. Never roll back order
+   data or an invoice mapping to undo a code release.
 
-For host provisioning, preview with `apt-get -s --no-install-recommends install ffmpeg`.
-After the provisioning GO, install the distribution package `ffmpeg` (also
-provides `ffprobe`) without unrelated upgrades and validate both commands as
-`photoapp`, with the unit's PATH. Verify a local synthetic MP4 encodes/decodes
-with H.264 and AAC; no provider call or production order is needed. First
-deploy the updated backup writer and all recovery readers together or update
-readers first. Do not activate video while any required reader only knows v1.
-
-Gemini Video uses the existing private mTLS/WireGuard listener. The Gemini
-credential stays on Hetzner: `--video-gemini-env` names a protected readable
-file with the existing approved project's `GEMINI_API_KEY` (never the key
-value on the command line). Installing that option alone opens only
-`GET /v1/video/models/gemini-omni-1.2-flash` for the existing verified core
-certificate; `POST /v1/video/interactions` is refused before reading its body.
-Run the GET from VDSina and verify the exact model and unchanged photo path
-`/v1/edit` before an activation GO. No public nginx location is needed.
-
-Only with a separate activation GO may the gateway get `--video-state` pointing
-to a new private replay journal distinct from the OpenAI journal. Store no
-media in that journal; preserve it across restarts. On VDSina release
-`RAVUNA_VIDEO_GATEWAY_APPROVED` using the existing mTLS client settings only
-after the route is verified. The old direct video key is ignored in production;
-direct fallback, redirects and automatic paid retries are not supported. Until
-activation, leave all three video flags off and the spend reserve at zero.
-The approved policy with a verified SHA-256, one existing owner, runtime flags
-and the one-invoice slot remain mandatory. To stop paid gateway operations,
-remove `--video-state` without removing the replay journal or the photo route.
+For rollback after the schema is migrated, use a video-aware code version or
+keep video closed with the current callback handler. Do not start old
+one-slot video code against a migrated live order ledger. Do not enable a
+legacy writer. Restore tests use synthetic media and the current readers.
 
 ## When deploy is unnecessary
 

@@ -59,7 +59,6 @@ from app.provider_context import ProviderContextService
 from app.provider_router import select_image_provider
 from app.video_export import available as video_export_available, validate_final
 from app.video_max import VIDEO_BRIEF
-from app.video_orders import normalized_source
 from app.video_profiles import PROFILES
 from app.video_provider import VideoResult
 
@@ -159,14 +158,6 @@ class FakeMaxTransport:
 class MaxApplicationTests(TestCase):
     def test_one_consent_for_photo_and_video_preserves_order_rights_and_withdrawal(self):
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
-        digest = hashlib.sha256(normalized_source(self.source)).hexdigest()
-        policy = json.dumps({"revision": "fixture", "recipient": "Fixture provider", "countries": "Fixture region",
-                             "processing_notice": "Fixture processing", "transfer_notice": "Fixture transfer",
-                             "offer_revision": "1.5", "offer_notice": "Fixture offer",
-                             "withdrawal_contact": "Fixture contact", "subjects": ["self_adult"],
-                             "reviewed_sources": {digest: "self_adult"},
-                             "live_pilot_approved": True, "approval_reference": "fixture"}).encode()
-        (self.settings.data_dir / "video-transfer-policy.json").write_bytes(policy)
         consent = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {
             "gemini_video": {"name": "Fixture", "countries": ["DE"]},
             "gemini_photo": {"name": "Fixture", "countries": ["DE"]},
@@ -176,11 +167,10 @@ class MaxApplicationTests(TestCase):
         self.settings = replace(
             self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
             app_env="production", robokassa_mode="production", robokassa_production_approved=True,
-            max_owner_user_ids=("u1", "u2"), video_production_owner_user_id="u1", video_production_pilot=True,
+            max_owner_user_ids=("u1", "u2"), video_allowed_user_ids=("u1",),
             video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60,
             video_gateway_approved=True, ai_gateway_url="https://127.0.0.1",
             ai_gateway_ca="fixture-ca", ai_gateway_cert="fixture-cert", ai_gateway_key="fixture-key",
-            video_real_photo_policy_sha256=hashlib.sha256(policy).hexdigest(),
             pd_consent_policy_sha256=stamp,
         )
         self.demo.settings = self.settings
@@ -189,28 +179,19 @@ class MaxApplicationTests(TestCase):
         export_check.start()
         self.addCleanup(export_check.stop)
         self.app.handle(self.event("bot_started"))
-        self.assertEqual(self.app.ui.current("u1").screen, "pd_consent")
         self.assertFalse(self.app.video_flow.allowed("u2"))
         self.assertEqual(self.app._photo_access("u2"), (False, True))
-        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
-        self.assertEqual(self.transport.downloaded_urls, [])
-        self.callback("pd:doc:consent:" + stamp)
-        self.assertEqual(self.app.ui.current("u1").screen, "pd_consent")
-        self.assertFalse(self.app._photo_consent_current("u1"))
-        self.callback("pd:doc:offer:1.5")
-        self.assertTrue(self.app._photo_consent_current("u1"))
         self.callback("video:menu")
         self.callback("video:kind:archive")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_pd")
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.assertEqual(self.transport.downloaded_urls, [])
+        self.callback("video:doc:consent:" + stamp)
+        self.assertEqual(self.app.ui.current("u1").screen, "video_pd")
+        self.assertFalse(self.app._photo_consent_current("u1"))
+        self.callback("video:doc:offer:1.5")
+        self.assertTrue(self.app._photo_consent_current("u1"))
         self.assertEqual(self.app.ui.current("u1").screen, "video_source")
-        original = self.source.read_bytes()
-        try:
-            Image.new("RGB", (320, 240), "#073025").save(self.source)
-            self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
-        finally:
-            self.source.write_bytes(original)
-        self.assertEqual(self.app.ui.current("u1").screen, "video_source")
-        with self.database.read() as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM video_jobs").fetchone()[0], 0)
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
         self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
         self.app.handle(self.event("message_created", text="Мягкий свет, человек улыбается. Без звука."))
@@ -223,12 +204,22 @@ class MaxApplicationTests(TestCase):
                              .fetchone()[:], ("ravuna-unified-offer", "1.5"))
         self.assertEqual((order["terms_version"], order["price_minor"]), ("video-real-v1", 19900))
         proof = json.loads(order["transfer_consent"])
-        self.assertEqual(proof["source_basis"], "reviewed_source")
-        self.assertNotIn("buyer_adult_at", proof)
-        self.assertNotIn("rights_at", proof)
+        self.assertEqual(set(proof), {"offer_revision", "pd_acceptance_id"})
         self.assertTrue(payment.video.transfer_allowed(order))
+        self.callback("video:cancel:" + order["token"])
+        self.callback("video:menu")
+        self.callback("video:kind:archive")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_source")
+        Image.new("RGB", (320, 240), "#073025").save(self.source)
+        self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
+        self.app.handle(self.event("message_created", text="Новый ролик с другого фото."))
+        with self.database.read() as conn:
+            orders = conn.execute("SELECT * FROM video_jobs").fetchall()
+            self.assertEqual(len(orders), 2)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM pd_consent_events").fetchone()[0], 1)
         self.callback("pd:revoke")
-        self.assertFalse(payment.video.transfer_allowed(payment.video.row(token=order["token"])))
+        self.assertTrue(all(not payment.video.transfer_allowed(row) for row in orders))
         self.assertFalse(self.app._photo_consent_current("u1"))
 
     def test_public_photo_rollout_requires_separate_current_consent_before_download(self):
