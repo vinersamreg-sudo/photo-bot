@@ -14,6 +14,7 @@ def price_label(amount_minor=PRICE_MINOR):
 
 DEFAULT_PROFILE = "vertical-v1"
 AUDIO_LABELS = {
+    "auto": "Звук по описанию",
     "music": "Фоновая музыка",
     "natural": "Естественные звуки",
     "voice": "Голосовая озвучка",
@@ -76,6 +77,8 @@ def validate_audio(profile, mode, voice):
 def generation_prompt(visual, profile, mode, voice=""):
     validate_audio(profile, mode, voice)
     sound = {
+        "auto": ("Follow the customer's audio instructions in the same brief, including requests for "
+                 "music, ambience, speech or silence. If audio is not specified, choose a suitable soundtrack."),
         "music": "Add instrumental background music only. No speech or sound effects.",
         "natural": "Add natural environmental sounds only. No music or speech.",
         "voice": "Use a natural Russian voice; say exactly the quoted text once, finishing "

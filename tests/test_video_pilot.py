@@ -546,6 +546,10 @@ class VideoPilotTests(unittest.TestCase):
         for mode, needle in (("music", "instrumental"), ("natural", "environmental"),
                              ("silent", "Do not add soundtrack")):
             self.assertIn(needle, generation_prompt("Visual", wb, mode))
+        brief = "Снег падает, камера приближается."
+        automatic = generation_prompt(brief, wb, "auto")
+        self.assertTrue(automatic.startswith(brief))
+        self.assertIn("If audio is not specified, choose a suitable soundtrack", automatic)
         with self.assertRaises(ValueError):
             self.order("wb", profile="ozon-portrait-v1")
 

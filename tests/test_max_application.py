@@ -58,6 +58,8 @@ from app.payment_webhook import PaymentWebhookServer
 from app.provider_context import ProviderContextService
 from app.provider_router import select_image_provider
 from app.video_export import available as video_export_available, validate_final
+from app.video_max import VIDEO_BRIEF
+from app.video_orders import normalized_source
 from app.video_profiles import PROFILES
 from app.video_provider import VideoResult
 
@@ -157,10 +159,12 @@ class FakeMaxTransport:
 class MaxApplicationTests(TestCase):
     def test_one_consent_for_photo_and_video_preserves_order_rights_and_withdrawal(self):
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
+        digest = hashlib.sha256(normalized_source(self.source)).hexdigest()
         policy = json.dumps({"revision": "fixture", "recipient": "Fixture provider", "countries": "Fixture region",
                              "processing_notice": "Fixture processing", "transfer_notice": "Fixture transfer",
                              "offer_revision": "1.5", "offer_notice": "Fixture offer",
                              "withdrawal_contact": "Fixture contact", "subjects": ["self_adult"],
+                             "reviewed_sources": {digest: "self_adult"},
                              "live_pilot_approved": True, "approval_reference": "fixture"}).encode()
         (self.settings.data_dir / "video-transfer-policy.json").write_bytes(policy)
         consent = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {
@@ -185,31 +189,31 @@ class MaxApplicationTests(TestCase):
         export_check.start()
         self.addCleanup(export_check.stop)
         self.app.handle(self.event("bot_started"))
-        self.callback("video:menu")
-        self.callback("video:kind:archive")
+        self.assertEqual(self.app.ui.current("u1").screen, "pd_consent")
         self.assertFalse(self.app.video_flow.allowed("u2"))
         self.assertEqual(self.app._photo_access("u2"), (False, True))
-        self.callback("video:agree")  # The old sandbox shortcut is ignored.
-        self.assertEqual(self.app.ui.current("u1").screen, "video_subject")
-        self.callback("video:subject:self_adult")
-        self.callback("video:transfer")  # Old Gemini-specific consent cannot be accepted.
-        self.assertEqual(self.app.ui.current("u1").screen, "video_pd")
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
         self.assertEqual(self.transport.downloaded_urls, [])
-        self.callback("video:doc:consent:" + stamp)
-        self.assertEqual(self.app.ui.current("u1").screen, "video_pd")
+        self.callback("pd:doc:consent:" + stamp)
+        self.assertEqual(self.app.ui.current("u1").screen, "pd_consent")
         self.assertFalse(self.app._photo_consent_current("u1"))
-        self.callback("video:doc:offer:1.5")
-        self.assertEqual(self.app.ui.current("u1").screen, "video_source")
+        self.callback("pd:doc:offer:1.5")
         self.assertTrue(self.app._photo_consent_current("u1"))
-        self.callback("menu")
         self.callback("video:menu")
         self.callback("video:kind:archive")
-        self.callback("video:subject:self_adult")
         self.assertEqual(self.app.ui.current("u1").screen, "video_source")
+        original = self.source.read_bytes()
+        try:
+            Image.new("RGB", (320, 240), "#073025").save(self.source)
+            self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
+        finally:
+            self.source.write_bytes(original)
+        self.assertEqual(self.app.ui.current("u1").screen, "video_source")
+        with self.database.read() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM video_jobs").fetchone()[0], 0)
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
-        self.callback("video:preset")
-        self.callback("video:audio:silent")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
+        self.app.handle(self.event("message_created", text="Мягкий свет, человек улыбается. Без звука."))
         self.assertEqual(self.app.ui.current("u1").screen, "video_order")
         with self.database.read() as conn:
             order = conn.execute("SELECT * FROM video_jobs").fetchone()
@@ -218,6 +222,10 @@ class MaxApplicationTests(TestCase):
             self.assertEqual(conn.execute("SELECT document_type,document_version FROM max_legal_acceptances")
                              .fetchone()[:], ("ravuna-unified-offer", "1.5"))
         self.assertEqual((order["terms_version"], order["price_minor"]), ("video-real-v1", 19900))
+        proof = json.loads(order["transfer_consent"])
+        self.assertEqual(proof["source_basis"], "reviewed_source")
+        self.assertNotIn("buyer_adult_at", proof)
+        self.assertNotIn("rights_at", proof)
         self.assertTrue(payment.video.transfer_allowed(order))
         self.callback("pd:revoke")
         self.assertFalse(payment.video.transfer_allowed(payment.video.row(token=order["token"])))
@@ -272,7 +280,7 @@ class MaxApplicationTests(TestCase):
         self.addCleanup(export_check.stop)
         demos = self.settings.data_dir / "video-demo"
         demos.mkdir()
-        for name in ("wildberries", "ozon-square"):
+        for name in ("wildberries", "ozon"):
             (demos / f"{name}-demo.mp4").touch()
         fake_demo_send = patch.object(self.transport, "send_video_file_once", create=True)
         sent = fake_demo_send.start()
@@ -293,19 +301,16 @@ class MaxApplicationTests(TestCase):
         sent.reset_mock()
         self.callback("video:menu")
         self.callback("video:kind:ozon")
-        self.assertEqual(self.app.ui.current("u1").screen, "video_profile")
-        self.callback("video:profile:ozon-square-v1")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_source")
         self.assertIn("199 ₽", shown()[0])
-        sent.assert_called_once_with("u1", demos / "ozon-square-demo.mp4", "Синтетический пример. Одно видео — 199 ₽.")
-        self.callback("video:agree")
+        sent.assert_called_once_with("u1", demos / "ozon-demo.mp4", "Синтетический пример. Одно видео — 199 ₽.")
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
         self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
-        self.callback("video:preset")
-        self.assertEqual(self.app.ui.current("u1").screen, "video_audio")
-        self.callback("video:audio:voice")
-        self.app.handle(self.event("message_created", text="Buy this 1"))
-        self.assertEqual(self.app.ui.current("u1").screen, "video_voice")
-        self.app.handle(self.event("message_created", text="Попробуйте наш новый кофе"))
+        self.assertEqual(shown()[0], VIDEO_BRIEF)
+        self.callback("video:audio:voice")  # Old callbacks cannot take a new order into a removed screen.
+        self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
+        brief = "Покажите чашку кофе, добавьте тихую музыку и произнесите: «Попробуйте наш новый кофе»."
+        self.app.handle(self.event("message_created", text=brief))
         checkout = self.app.ui.current("u1")
         self.assertEqual(checkout.screen, "video_order")
         with self.database.read() as conn:
@@ -314,7 +319,9 @@ class MaxApplicationTests(TestCase):
         self.assertEqual(order["price_minor"], 19900)
         self.assertEqual(order["terms_version"], "video-test-v2")
         self.assertIn("Оплатить 199 ₽", [button.text for button in shown()[1]])
-        self.assertEqual((order["profile"], order["audio_mode"]), ("ozon-square-v1", "voice"))
+        self.assertEqual((order["profile"], order["audio_mode"], order["voice_text"]),
+                         ("ozon-portrait-v1", "auto", ""))
+        self.assertEqual(order["instruction"], brief)
         self.assertIsNone(order["paid_at"])
         self.assertEqual(self.demo.commerce.balance(order["user_id"]).available, 2)
         self.assertIsNotNone(payment.video)
@@ -337,10 +344,9 @@ class MaxApplicationTests(TestCase):
         self.assertNotEqual(self.app.ui.current("u1").screen, "video_menu")
         self.callback("video:menu")
         self.callback("video:kind:wb")
-        self.callback("video:agree")
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
-        self.callback("video:preset")
-        self.callback("video:audio:silent")
+        brief = "Плавный поворот товара, без звука."
+        self.app.handle(self.event("message_created", text=brief))
         with self.database.read() as conn:
             order = conn.execute("SELECT * FROM video_jobs").fetchone()
         initial = order
@@ -388,10 +394,11 @@ class MaxApplicationTests(TestCase):
         restarted.video.generate_one(provider)
         restarted.video.deliver_one(transport)
         provider.generate.assert_called_once()
+        self.assertIn(brief, provider.generate.call_args.args[1])
         transport.assert_called_once()
         actor, delivered = transport.call_args.args
         self.assertEqual(actor, "u1")
-        validate_final(delivered, PROFILES["wb-v1"], "silent")
+        validate_final(delivered, PROFILES["wb-v1"], "auto")
         self.assertEqual(restarted.video.row(invoice=invoice)["state"], "delivered")
         self.assertEqual(self.demo.commerce.balance(user), before)
         listener.on_paid.assert_not_called()

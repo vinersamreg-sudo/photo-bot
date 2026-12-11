@@ -63,7 +63,7 @@ def load_policy(settings):
         if (not isinstance(subjects, list) or not subjects or
             any(not isinstance(subject, str) or subject not in SUBJECTS for subject in subjects) or
             not isinstance(reviewed, dict) or any(
-                not _HEX.fullmatch(digest) or subject not in ("other_adults", "guardian")
+                not _HEX.fullmatch(digest) or subject not in subjects
                 for digest, subject in reviewed.items()
             )
         ):
@@ -87,6 +87,10 @@ def permits(settings, proof, digest=None):
         if (not consent or "gemini_video" not in consent["scopes"]
                 or type(proof.get("pd_acceptance_id")) is not int or proof["pd_acceptance_id"] <= 0):
             return False
+    if "source_basis" in proof:
+        # A reviewed exact file is evidence; the absence of a subject answer is not.
+        return (unified and proof["source_basis"] == "reviewed_source" and digest is not None
+                and policy.get("reviewed_sources", {}).get(digest) == proof["subject"])
     fields = ("buyer_adult_at", "rights_at") if unified else (
         "buyer_adult_at", "rights_at", "processing_at", "transfer_at", "offer_at")
     try:

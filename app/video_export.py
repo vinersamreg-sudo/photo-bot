@@ -68,6 +68,8 @@ def validate_final(path, profile, mode):
     if mode == "silent":
         if audio:
             raise VideoExportError("unexpected_audio")
+    elif mode == "auto" and not audio:
+        return
     elif not audio or audio.get("codec_name") != "aac":
         raise VideoExportError("audio_missing_or_invalid")
     elif _audio_filter(path):
@@ -78,7 +80,7 @@ def export_video(source, output, profile, mode):
     _, audio, duration = _probe(source)
     if not abs(duration - profile.seconds) <= 0.25:
         raise VideoExportError("invalid_provider_duration")
-    if mode != "silent" and not audio:
+    if mode not in {"silent", "auto"} and not audio:
         raise VideoExportError("audio_missing_or_invalid")
     # Center crop at source resolution and only then scale; do not generate padding.
     ratio = f"{profile.width}/{profile.height}"
@@ -86,11 +88,16 @@ def export_video(source, output, profile, mode):
     video_filter = (f"{crop},scale={profile.width}:{profile.height}:flags=lanczos,"
                     f"setsar=1,fps={profile.fps},tpad=stop_mode=clone:stop_duration=0.25")
     audio_args = ["-an"]
-    if mode != "silent":
-        normalize = _audio_filter(source)
-        audio_args = ["-map", "0:a:0", "-c:a", "aac", "-b:a", "128k", "-ar", "48000"]
-        if normalize:
-            audio_args += ["-af", normalize]
+    if mode != "silent" and audio:
+        try:
+            normalize = _audio_filter(source)
+        except VideoExportError as error:
+            if mode != "auto" or str(error) != "audio_inaudible":
+                raise
+        else:
+            audio_args = ["-map", "0:a:0", "-c:a", "aac", "-b:a", "128k", "-ar", "48000"]
+            if normalize:
+                audio_args += ["-af", normalize]
     _run("ffmpeg", "-nostdin", "-v", "error", "-xerror", "-n", "-threads", "2",
          "-i", str(source), "-map", "0:v:0", "-map_metadata", "-1", "-map_chapters", "-1",
          "-t", str(profile.seconds), "-vf", video_filter, "-filter_threads", "2", "-c:v",
