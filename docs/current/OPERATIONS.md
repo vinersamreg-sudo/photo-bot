@@ -89,6 +89,16 @@ and the informational number of commits by which `main` is ahead. Production is
 not required to equal `main` head. A deployed SHA missing from canonical history
 is an error; unavailable Git evidence is reported as `unavailable`, never guessed.
 
+## GitHub and private reports
+
+The ChatGPT–Codex GitHub Issues experiment is retired. Do not monitor Issues,
+send discovery notifications, or ingest assignments from GitHub. Start work
+only from an explicit instruction in the private chat. GitHub remains available
+for ordinary repository work, PRs and CI. Never put secrets, client data, raw
+logs, financial metrics, or private Drive links into public GitHub content.
+Share approved, redacted reports in a restricted owner-selected folder and
+verify access before returning its link privately.
+
 ## Built-in reports
 
 ```bash

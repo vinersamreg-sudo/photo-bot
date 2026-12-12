@@ -18,13 +18,16 @@ requests and pushes. Site production deployment is separately manual in
 Changing or fast-forwarding `main` therefore cannot deploy the application or
 site by itself.
 
-### Prepared 490 RUB package release (not deployed)
+### 490 RUB package release record
 
-PR #49 adds 490 RUB / 22 edits / 11 originals; the existing 49 RUB / 2+1 and
-1990 RUB / 100+50 products remain unchanged. No schema/dependency migration or
-configuration activation is required. PR #48 retention/storage is excluded.
+PR #49 added 490 RUB / 22 edits / 11 originals; the original 49 RUB / 2+1 and
+1990 RUB / 100+50 products remained unchanged. [Production](PRODUCTION.md#observed-runtime-and-package-availability)
+records verified availability. PR #48 retention/storage is not part of this
+package release.
 
-After a separate owner GO, use one coordinated release:
+The checklist below describes the original coordinated release, not a pending
+deployment. Do not replay it; for an authorized future release verify the actual
+target and topology first, rather than assuming a legacy workflow targets VDSina.
 
 1. Recheck the approved PR head, merge only that head, and wait for Backend and
    Site CI on the exact merge SHA. Pin both deploy workflows to that SHA; never

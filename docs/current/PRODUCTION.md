@@ -8,7 +8,11 @@ Do not copy these flags into other current documents.
 - VDSina is the production data host and sole MAX consumer. The private admin
   journal also runs there, on loopback via SSH only. The former Hetzner
   journal is disabled and lacks the required role marker; its historical
-  SQLite is not a fallback. Hetzner still handles AI and payment forwarding.
+  SQLite is not a fallback. The old Hetzner bot service is fenced. Hetzner runs
+  the private AI gateway and forwards the established public Robokassa ResultURL
+  to the active VDSina payment intake. The public ResultURL is unchanged.
+- REG.Облако is the production recovery store. See [Operations](OPERATIONS.md#backup-and-recovery-proof)
+  for verification, rotation and the separate watchdog.
 - Application: `/opt/photo-bot`.
 - Runtime/deploy user: `photoapp`.
 - Python: `/opt/photo-bot/venv/bin/python`.
@@ -20,7 +24,8 @@ Do not copy these flags into other current documents.
 
 ## Approved normal baseline
 
-At the time of this efficiency sprint, public production is intentionally open:
+Public production is intentionally open. The product gates are distinct from
+the selected provider and from the defaults for new installations:
 
 ```text
 MAX_PUBLIC_ACCESS_ENABLED=true
@@ -33,8 +38,6 @@ PAYMENT_REFUNDS_ENABLED=false
 ROBOKASSA_MODE=production
 ROBOKASSA_PRODUCTION_APPROVED=true
 OPENAI_IMAGE_REQUESTS_ENABLED=true
-IMAGE_PROVIDER=gemini
-GEMINI_IMAGE_MODEL=gemini-3-pro-image
 IMAGE_DIRECT_PROMPT_ENABLED=true
 PILOT_USER_LIMIT=0
 ```
@@ -43,12 +46,38 @@ OpenAI and Gemini/Nano Banana direct mode sends the exact original Unicode text.
 Preservation guard settings have been removed from code and deploy defaults;
 old environment keys, if retained for rollback, are not read by this release.
 
-`GEMINI_API_KEY` must be configured as a secret; operator output reports only
-whether it is present, never its value. OpenAI remains configured as a manual
-rollback provider and is not an automatic fallback.
+Provider selection is explicit. The generic application default, when not
+overridden, is Gemini Nano Banana Pro (`gemini-3-pro-image`); this does not
+describe the observed production route. There is no automatic provider fallback.
 
 This is a documented baseline, not permission to rewrite `.env`. Always read and
 snapshot the actual current values before testing or deployment.
+
+## Observed runtime and package availability
+
+Read-only verification on **2026-12-06 (Europe/Samara)**:
+
+- The VDSina bot is active in public polling mode; its product and payment gates
+  matched the baseline above. Its admin journal was active and loopback-only;
+  the old Hetzner bot and admin journal were not running. The Hetzner AI gateway
+  and the VDSina payment intake were active.
+- The effective provider was `IMAGE_PROVIDER=openai` with
+  `OPENAI_IMAGE_MODEL=gpt-image-2.5-sunburst-2026-09-08` and the private
+  mTLS gateway on Hetzner. Recent successful attempt metadata corroborated the
+  provider and model. This documents the selected route, not a change to the
+  repository default or authorization to switch providers.
+- The served site lists all three one-time packages: 49 ₽ (2 edits / 1 original),
+  490 ₽ (22 edits / 11 originals) and 1990 ₽ (100 edits / 50 originals). Existing
+  production records contained validated Robokassa callbacks and corresponding
+  grants for each package. No checkout or payment was initiated, and individual
+  MAX screens were not exercised in this documentation check.
+- Recovery, freshness watchdog and capacity timers were enabled and active.
+  Timer state alone does not establish recent recovery or watchdog success.
+
+Evidence: effective process settings, systemd role and listener state, served
+site release files and read-only SQLite checks. These are point-in-time
+observations, not a full release audit or a claim that every deployed file
+matches the current main branch.
 
 ## Fresh-install baseline
 
@@ -71,9 +100,9 @@ public; transport/access/payment gates still deny public commercial operation.
 
 ## Ordinary deploy rule
 
-An ordinary deploy preserves the existing values in `.env`. It may set a safe
-default only when a key is missing. It must not close a working public service and
-must not open a fresh server.
+An ordinary deploy preserves the existing `.env` byte for byte, without adding
+missing keys. Fresh provisioning is a separate, fail-closed operation. A deploy
+must neither close a working public service nor open a fresh server.
 
 ## Required health evidence
 
