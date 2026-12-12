@@ -1096,6 +1096,7 @@ class MaxApplication:
         dialog = self.store.get(user_id)
         screen = str(kwargs.pop("screen", self._screen_name(dialog)))
         context = kwargs.pop("context", self._screen_context(dialog))
+        force_new_message = bool(kwargs.pop("force_new_message", False))
         if self.settings.max_single_screen_ui_enabled:
             result = self.ui.render(
                 user_id,
@@ -1106,6 +1107,7 @@ class MaxApplication:
                 chat_id=dialog.chat_id if dialog else None,
                 expected_revision=kwargs.pop("expected_revision", None),
                 notify=bool(kwargs.pop("notify", False)),
+                force_new_message=force_new_message,
             )
             if not result.applied or not result.message_id:
                 raise MaxTransportError("MAX UI screen was superseded")

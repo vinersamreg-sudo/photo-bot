@@ -336,14 +336,28 @@ class VideoPilotTests(unittest.TestCase):
         self.assertIn('name="OutSum" value="199.00"', reply.text)
         self.assertIn("Receipt", reply.text)
         self.assertNotIn("package:", reply.text)
-        self.assertEqual(httpx.get(f"{url}/payment/success/{token}").status_code, 200)
+        returned = httpx.get(f"{url}/payment/success/{token}")
+        self.assertEqual(returned.status_code, 200)
+        self.assertIn("Ждём подтверждения оплаты", returned.text)
+        self.assertIn("Открыть Ravuna в MAX", returned.text)
+        self.assertIn("location.replace", returned.text)
+        self.assertIn("script-src 'nonce-", returned.headers["Content-Security-Policy"])
+        self.assertNotIn("?start=", returned.text)
         self.assertIsNone(self.jobs.claim())
+        buyer = Mock(return_value="buyer-ack")
+        self.jobs.notify_buyer_one(buyer)
+        buyer.assert_not_called()
         self.assertEqual(httpx.post(url+route, data=self.signed(order, "149.00")).status_code, 400)
         self.assertEqual(httpx.post(url+route, data=self.signed(order, token="f"*32)).status_code, 400)
         for _ in range(2):
             self.assertEqual(httpx.post(url+route, data=self.signed(order)).text, f"OK{order['invoice_id']}")
         listener.on_paid.assert_not_called()
         self.assertEqual(self.jobs.row(token=token)["state"], "queued")
+        returned = httpx.get(f"{url}/payment/success/{token}")
+        self.assertIn("Оплата подтверждена", returned.text)
+        for _ in range(2):
+            self.jobs.notify_buyer_one(buyer)
+        buyer.assert_called_once_with("test-owner", "buyer_paid")
         self.assertIsNone(self.jobs.owned("other", token))
         with self.db.read() as con:
             self.assertEqual(con.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
@@ -354,6 +368,7 @@ class VideoPilotTests(unittest.TestCase):
         with self.assertRaises(VideoCheckoutUnavailable):
             self.order()
         self.jobs.accept(self.signed(order))
+        self.now += timedelta(seconds=3)
         adapter = Mock()
         adapter.generate.return_value = VideoResult(MP4, {"total_input_tokens": 10}, 420000, 2500)
         exporter = lambda source, target, _profile, _mode: target.write_bytes(source.read_bytes())
@@ -368,6 +383,43 @@ class VideoPilotTests(unittest.TestCase):
         with self.db.read() as con:
             states = {r[0] for r in con.execute("SELECT state FROM video_jobs")}
         self.assertEqual(states, {"delivered"})
+        final = self.jobs.row(invoice=order["invoice_id"])
+        self.assertEqual((final["queue_ms"], final["elapsed_ms"]), (3000, 2500))
+        self.assertGreaterEqual(final["export_ms"], 0)
+        self.assertGreaterEqual(final["delivery_ms"], 0)
+        summary = AdminJournal(self.settings.database_path, self.base).video_summary()
+        self.assertEqual(summary["timings"]["queue_ms"], (1, 3000))
+        self.assertIn("Доставка в MAX", render_video_summary(summary).decode())
+
+    def test_paid_http_400_preserves_one_paid_checkout_and_refund_path_without_replay(self):
+        order = self.order("general")
+        for _ in range(2):
+            self.assertEqual(self.jobs.accept(self.signed(order))[0], 200)
+        adapter = Mock()
+        adapter.generate.side_effect = VideoProviderError("http_400", unknown=False)
+        self.jobs.generate_one(adapter)
+        self.jobs.recover()
+        self.jobs.generate_one(adapter)
+        adapter.generate.assert_called_once()
+        state = self.jobs.row(invoice=order["invoice_id"])
+        self.assertEqual((state["state"], state["reason"], state["cost_micros"]), ("failed", "http_400", None))
+        self.assertGreaterEqual(state["elapsed_ms"], 0)
+        self.assertIsNotNone(state["paid_at"])
+        self.assertFalse(self.jobs.recover_local_result(order["invoice_id"], "checked no result exists"))
+        admin = Mock(return_value="admin-ack")
+        self.jobs.alert_one(admin, skip_buyer="test-owner")
+        admin.assert_not_called()
+        self.assertEqual(AdminJournal(self.settings.database_path, self.base).video_summary()["alerts"][0]["code"], "http_400")
+        with self.assertRaises(ValueError):
+            self.jobs.form(state, "https://ravuna.ru")
+        buyer = Mock(return_value="buyer-ack")
+        for _ in range(3):
+            self.jobs.notify_buyer_one(buyer)
+        self.assertEqual([x.args for x in buyer.call_args_list], [("test-owner", "buyer_paid"),
+                                                                 ("test-owner", "buyer_review")])
+        self.assertTrue(self.jobs.mark_manual_refund(order["invoice_id"], "provider-confirmed synthetic refund"))
+        self.assertFalse(self.jobs.mark_manual_refund(order["invoice_id"], "provider-confirmed synthetic refund"))
+        self.assertEqual(self.jobs.row(invoice=order["invoice_id"])["state"], "refunded")
 
     def test_timeout_and_interrupted_delivery_never_replay(self):
         row = self.order()
@@ -455,6 +507,15 @@ class VideoPilotTests(unittest.TestCase):
     def test_renew_late_duplicate_and_admin_totals(self):
         old = self.order()
         self.now += timedelta(minutes=31)
+        listener = PaymentWebhookServer(self.pay, "127.0.0.1", 0, "/payments/robokassa/result")
+        listener.start()
+        self.addCleanup(listener.stop)
+        expired = httpx.get(f"http://127.0.0.1:{listener.bound_port}/p/{old['token']}")
+        self.assertEqual(expired.status_code, 410)
+        self.assertIn("Ссылка устарела", expired.text)
+        self.assertIn("Мои заказы видео", expired.text)
+        self.assertIn("Открыть Ravuna в MAX", expired.text)
+        self.assertNotIn("location.replace", expired.text)
         with self.assertRaises(VideoCheckoutUnavailable):
             self.jobs.renew("other", old["token"])
         new = self.jobs.renew("u", old["token"])

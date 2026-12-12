@@ -76,9 +76,12 @@ class PaymentWebhookServer:
                 status_url: str | None = None,
                 action_url: str | None = None,
                 action_label: str = "Обновить состояние",
+                auto_open: bool = False,
             ) -> None:
+                nonce = secrets.token_urlsafe(18) if action_url and auto_open else None
+                action_id = ' id="ravuna-return"' if nonce else ""
                 action = (
-                    f'<p><a href="{escape(action_url, quote=True)}">'
+                    f'<p><a{action_id} href="{escape(action_url, quote=True)}">'
                     f"{escape(action_label)}</a></p>"
                     if action_url else ""
                 )
@@ -92,6 +95,11 @@ class PaymentWebhookServer:
                     f'<p><a href="{escape(status_url, quote=True)}">Проверить статус здесь</a></p>'
                     if status_url else ""
                 )
+                automatic = (
+                    f'<script nonce="{nonce}">setTimeout(function(){{'
+                    'if(!document.hidden){location.replace(document.getElementById("ravuna-return").href);}'
+                    '},300);</script>' if nonce else ""
+                )
                 body = (
                     "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
                     '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -99,7 +107,7 @@ class PaymentWebhookServer:
                     'h1{font-size:1.5rem}a,summary{display:inline-block;padding:.6rem 0}</style>'
                     f"<title>{escape(title)}</title></head><body>"
                     f"<main><h1>{escape(title)}</h1><p>{escape(message)}</p>{action}{check}{recovery}</main>"
-                    "</body></html>"
+                    f"{automatic}</body></html>"
                 ).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -107,7 +115,9 @@ class PaymentWebhookServer:
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
+                scripts = f"script-src 'nonce-{nonce}'; " if nonce else ""
+                self.send_header("Content-Security-Policy", "default-src 'none'; " + scripts
+                                 + "style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -174,19 +184,42 @@ class PaymentWebhookServer:
                 video = owner.video
                 video_order = video.checkout_job(token) if video and len(token) == 32 else None
                 if video_order:
+                    chat = owner.service.bot_link()
+                    state = video_order["state"]
+                    paid = bool(video_order["paid_at"])
                     if kind == "checkout":
                         try:
                             if video_order["token"] != token:
                                 raise ValueError("Superseded video checkout")
                             self._payment_form(token, video_order=video_order)
                         except ValueError:
-                            self._page(410, "Ссылка недоступна", "Проверьте заказ в чате Ravuna.")
+                            if paid:
+                                title, message = ("Возврат подтверждён" if state == "refunded" else "Оплата подтверждена",
+                                                  "Повторно платить не нужно. Сообщения о заказе придут в тот же чат.")
+                            elif video_order["cancelled_at"]:
+                                title, message = "Заказ отменён", "Если деньги списались, не платите повторно."
+                            elif video_order["expires_at"] <= video.clock().isoformat() or video_order["token"] != token:
+                                title, message = ("Ссылка устарела", "Откройте «Мои заказы видео» в Ravuna и обновите ссылку, "
+                                                  "только если не платили. Если деньги списались, не платите повторно.")
+                            else:
+                                title, message = ("Оплата сейчас недоступна",
+                                                  "Вернитесь в чат и откройте заказ. Если деньги списались, не платите повторно.")
+                            self._page(410, title, message, action_url=chat, action_label="Открыть Ravuna в MAX")
                     else:
-                        paid = video_order["paid_at"] and video_order["state"] != "refunded"
+                        if state == "refunded":
+                            title, message = "Возврат подтверждён", "Повторно платить не нужно."
+                        elif paid:
+                            title, message = ("Оплата подтверждена",
+                                              "Повторно платить не нужно. Сообщения о заказе придут в этот чат.")
+                        elif kind == "success":
+                            title, message = ("Ждём подтверждения оплаты",
+                                              "Не платите повторно. Когда оплата подтвердится, сообщим в MAX.")
+                        else:
+                            title, message = ("Оплата пока не подтверждена",
+                                              "Вернитесь в чат Ravuna. Если деньги списались, не платите повторно.")
                         self._page(
-                            200, "Оплата подтверждена" if paid else "Проверьте статус оплаты в Ravuna",
-                            "Закройте окно оплаты и вернитесь в тот же чат. Результат придёт в него.",
-                            action_url=owner.service.bot_link(), action_label="Открыть Ravuna в MAX",
+                            200, title, message + " Если MAX не открылся, нажмите кнопку ниже.",
+                            action_url=chat, action_label="Открыть Ravuna в MAX", auto_open=(kind == "success"),
                         )
                     return True
                 try:

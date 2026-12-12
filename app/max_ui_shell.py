@@ -295,6 +295,7 @@ class MaxUiShell:
         expected_revision: Optional[int] = None,
         notify: bool = False,
         force_new_image_message: bool = False,
+        force_new_message: bool = False,
     ) -> RenderResult:
         now = _now()
         buttons = with_feedback_button(buttons, screen)
@@ -352,10 +353,10 @@ class MaxUiShell:
         )
         message_id = previous_message_id
         used_fallback = False
-        replace_with_new_image = bool(
-            previous_message_id and image is not None and force_new_image_message
+        replace_with_new_message = bool(
+            previous_message_id and (force_new_message or (image is not None and force_new_image_message))
         )
-        if replace_with_new_image:
+        if replace_with_new_message:
             try:
                 message_id = self._send(
                     platform_user_id,
@@ -437,7 +438,7 @@ class MaxUiShell:
                 current.revision if current else revision,
                 used_fallback,
             )
-        if replace_with_new_image and previous_message_id:
+        if replace_with_new_message and previous_message_id:
             try:
                 self.transport.delete_message(previous_message_id)
             except MaxTransportError:

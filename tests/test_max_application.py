@@ -59,7 +59,7 @@ from app.payment_webhook import PaymentWebhookServer
 from app.provider_context import ProviderContextService
 from app.provider_router import select_image_provider
 from app.video_export import available as video_export_available, validate_final
-from app.video_max import VIDEO_BRIEF, VIDEO_INTAKE
+from app.video_max import VIDEO_BRIEF, VIDEO_INTAKE, VideoWorker
 from app.video_profiles import PROFILES
 from app.video_provider import VideoResult
 
@@ -326,16 +326,23 @@ class MaxApplicationTests(TestCase):
         self.assertEqual(shown()[1][0].text, "✨ Создать видео из фотографии")
         self.callback("video:kind:general")
         self.assertIn(VIDEO_INTAKE, shown()[0])
+        self.assertIn("Посмотреть пример", [b.text for b in shown()[1]])
+        sent.assert_not_called()
+        self.callback("video:example")
         sent.assert_called_once_with("u1", demos / "archive-demo.mp4", "Пример видео, созданного ИИ. Одно видео — 199 ₽.")
         sent.reset_mock()
         self.callback("video:menu")
         self.callback("video:kind:wb")
+        sent.assert_not_called()
+        self.callback("video:example")
         sent.assert_called_once_with("u1", demos / "wildberries-demo.mp4", "Пример видео, созданного ИИ. Одно видео — 199 ₽.")
         sent.reset_mock()
         self.callback("video:menu")
         self.callback("video:kind:ozon")
         self.assertEqual(self.app.ui.current("u1").screen, "video_source")
         self.assertIn("199 ₽", shown()[0])
+        sent.assert_not_called()
+        self.callback("video:example")
         sent.assert_called_once_with("u1", demos / "ozon-demo.mp4", "Пример видео, созданного ИИ. Одно видео — 199 ₽.")
         self.app.handle(self.event("message_created", image_url="https://iu.oneme.ru/source"))
         self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
@@ -343,9 +350,14 @@ class MaxApplicationTests(TestCase):
         self.callback("video:audio:voice")  # Old callbacks cannot take a new order into a removed screen.
         self.assertEqual(self.app.ui.current("u1").screen, "video_brief")
         brief = "Покажите чашку кофе, добавьте тихую музыку и произнесите: «Попробуйте наш новый кофе»."
+        previous = self.app.ui.current("u1").message_id
+        sent_count = len(self.transport.messages)
         self.app.handle(self.event("message_created", text=brief))
         checkout = self.app.ui.current("u1")
         self.assertEqual(checkout.screen, "video_order")
+        self.assertNotEqual(checkout.message_id, previous)
+        self.assertEqual(len(self.transport.messages), sent_count + 1)
+        self.assertNotIn("24 часов", self.transport.messages[-1][1])
         with self.database.read() as conn:
             order = conn.execute("SELECT * FROM video_jobs").fetchone()
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
@@ -432,8 +444,12 @@ class MaxApplicationTests(TestCase):
             form = client.get("/p/" + order["token"])
             self.assertIn('name="OutSum" value="199.00"', form.text)
             self.assertIn('name="IsTest" value="1"', form.text)
+            self.assertIn('name="SuccessUrl2"', form.text)
             self.assertEqual(client.get("/payment/success/" + order["token"]).status_code, 200)
             self.assertIsNone(payment.video.claim())
+            payment_screen = self.app.ui.current("u1")
+            self.app.handle(self.event("bot_started"))
+            self.assertEqual(self.app.ui.current("u1"), payment_screen)
             invoice, token = order["invoice_id"], order["token"]
             signature = hashlib.sha256(f"199.00:{invoice}:two:Shp_order={token}".encode()).hexdigest()
             message = {"InvId": str(invoice), "OutSum": "199.00", "Shp_order": token,
@@ -452,17 +468,21 @@ class MaxApplicationTests(TestCase):
                        capture_output=True, check=True, timeout=30)
         provider = Mock()
         provider.generate.return_value = VideoResult(raw.read_bytes(), {}, 417024, 10)
-        restarted.video.generate_one(provider)
-        transport = Mock(return_value="local-max-file-message")
-        restarted.video.deliver_one(transport)
-        restarted.video.recover()
-        restarted.video.generate_one(provider)
-        restarted.video.deliver_one(transport)
+        worker = VideoWorker(SimpleNamespace(settings=self.app.settings, payments=restarted, transport=self.transport))
+        with patch("app.video_max.GeminiOmni", return_value=provider), patch.object(
+                self.transport, "send_video_file_once", create=True, return_value="local-max-file-message") as transport:
+            for _ in range(2):
+                restarted.video.recover()
+                worker.stop_event = Mock()
+                worker.stop_event.is_set.side_effect = [False, False, True]
+                worker._run()
         provider.generate.assert_called_once()
         self.assertIn(brief, provider.generate.call_args.args[1])
         transport.assert_called_once()
-        actor, delivered = transport.call_args.args
+        actor, delivered, caption = transport.call_args.args
         self.assertEqual(actor, "u1")
+        self.assertEqual(caption, "Ваше видео Ravuna")
+        self.assertEqual(sum(m[1].startswith("Оплата получена. Заказ принят") for m in self.transport.messages), 1)
         validate_final(delivered, PROFILES["wb-v1"], "auto")
         self.assertEqual(restarted.video.row(invoice=invoice)["state"], "delivered")
         self.assertEqual(self.demo.commerce.balance(user), before)
