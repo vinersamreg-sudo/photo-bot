@@ -94,6 +94,71 @@ class VideoGatewayTests(unittest.TestCase):
         self.assertIsInstance(item["duration_ms"], int)
         self.assertEqual(len(self.seen), 1)
 
+    def test_google_message_details_code_and_request_id_are_bounded_and_redacted(self):
+        private = "Мария Alice Sample example@example.org +7-921-333-22-11"
+        image = base64.b64encode(JPEG).decode()
+        key = "test-key-not-for-the-log"
+        secret = "credentials-from-unknown-field"
+        body = json.loads(payload())
+        body["input"][1]["text"] = private
+        response = httpx.Response(400, headers={"x-goog-request-id": "goog-fixture-abc123",
+                                               "x-request-id": "proxy-id"}, json={
+            "error": {"code": 400, "status": "NEW_VIDEO_VALIDATION_ERROR",
+                      "message": f"Invalid aspect ratio for image. {private} {key} {image} "
+                                 "https://example.org/private?api_key=hidden-secret",
+                      "details": [
+                          {"@type": "type.googleapis.com/google.rpc.ErrorInfo",
+                           "reason": "NEW_ASPECT_CONSTRAINT", "domain": "generativelanguage.googleapis.com",
+                           "metadata": {"source": private, "arbitrary": secret}},
+                          {"@type": "type.googleapis.com/google.rpc.BadRequest", "fieldViolations": [
+                              {"field": "input[0].mime_type", "description": f"Image format is not supported. {secret}",
+                               "reason": "NEW_MIME_RULE"},
+                              {"field": "input[12].text", "description": f"Invalid value: '{private}'"},
+                              {"field": "input[0].data." + secret, "description": key},
+                          ]},
+                          {"@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                           "violations": [{"subject": private, "description": "Quota limit exceeded."}]},
+                      ]},
+        })
+        journal = self.root / "diagnostics.jsonl"
+        with patch.dict("os.environ", {"RAVUNA_AI_DIAGNOSTICS_LOG": str(journal)}):
+            gate = VideoGateway(key, state=self.state, client_factory=self.client(response))
+            self.assertEqual(gate.generate(OPERATION, json.dumps(body).encode()), (400, b"{}"))
+        raw = journal.read_text()
+        for forbidden in (private, "Alice", "Sample", "example.org", "333-22", key, image, secret,
+                          "hidden-secret", "proxy-id", "metadata", "subject"):
+            self.assertNotIn(forbidden, raw)
+        item = json.loads(raw)
+        self.assertEqual(item["gemini_error_code"], 400)
+        self.assertEqual(item["gemini_code"], "NEW_VIDEO_VALIDATION_ERROR")
+        self.assertEqual(item["gemini_reason"], "NEW_ASPECT_CONSTRAINT")
+        self.assertEqual(item["gemini_request_id"], "goog-fixture-abc123")
+        self.assertTrue(item["gemini_message"].startswith("Invalid aspect ratio for image."))
+        violation = item["gemini_details"][1]["fieldViolations"][0]
+        self.assertEqual(violation["field"], "input[0].mime_type")
+        self.assertTrue(violation["description"].startswith("Image format is not supported."))
+        self.assertEqual(violation["reason"], "NEW_MIME_RULE")
+        self.assertEqual(item["gemini_details"][2]["violations"], [{"description": "Quota limit exceeded."}])
+
+    def test_google_detail_request_id_and_truncation_keep_the_error_record(self):
+        description = "Image aspect ratio is not supported. " * 7
+        response = httpx.Response(400, json={"error": {"code": 400, "details": [
+            {"@type": "type.googleapis.com/google.rpc.RequestInfo",
+             "requestId": "fixture-from-details", "servingData": "private-serving-data"},
+            *[{"@type": "type.googleapis.com/google.rpc.BadRequest",
+               "fieldViolations": [{"field": "response_format.resolution", "description": description}] * 5}] * 6,
+        ]}})
+        journal = self.root / "diagnostics.jsonl"
+        with patch.dict("os.environ", {"RAVUNA_AI_DIAGNOSTICS_LOG": str(journal)}):
+            gate = VideoGateway("synthetic.auth", state=self.state, client_factory=self.client(response))
+            self.assertEqual(gate.generate(OPERATION, payload()), (400, b"{}"))
+        raw = journal.read_text()
+        self.assertNotIn("private-serving-data", raw)
+        item = json.loads(raw)
+        self.assertEqual(item["gemini_request_id"], "fixture-from-details")
+        self.assertEqual(item["gemini_error_code"], 400)
+        self.assertTrue(item["gemini_details_truncated"])
+
     def test_live_calls_only_mtls_gateway_and_never_retries_or_redirects(self):
         settings = Settings(base_dir=self.root, app_env="production", openai_api_key="",
                             openai_image_model="fixture", video_gateway_approved=True,

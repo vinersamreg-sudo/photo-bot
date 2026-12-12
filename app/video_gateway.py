@@ -27,14 +27,39 @@ MAX_METADATA = 64 * 1024
 MAX_ERROR = 16 * 1024
 PROVIDER_TIMEOUT = 300.0
 REJECTIONS = {400, 401, 403, 404, 429}
-SAFE_CODES = {
-    "INVALID_ARGUMENT", "INVALID_REQUEST", "FAILED_PRECONDITION", "PERMISSION_DENIED",
-    "UNAUTHENTICATED", "NOT_FOUND", "RESOURCE_EXHAUSTED", "INTERNAL", "UNAVAILABLE",
-    "SAFETY", "CONTENT_POLICY_VIOLATION", "PROHIBITED_CONTENT", "BILLING_DISABLED", "API_KEY_INVALID",
-}
+MACHINE_CODE = re.compile(r"(?=.{1,63}\Z)(?:[A-Z][A-Z0-9_]*|[a-z][a-z0-9]*_[a-z0-9_]+)")
+REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
+RPC_TYPE = re.compile(r"type\.googleapis\.com/google\.rpc\.[A-Z][A-Za-z]{1,39}")
 SAFE_FIELDS = {"model", "input", "input.type", "input.mime_type", "input.data", "input.text",
                "response_format", "response_format.type", "response_format.aspect_ratio",
-               "response_format.resolution", "response_format.duration", "store"}
+               "response_format.resolution", "response_format.duration", "store", "generation_config",
+               "generation_config.max_output_tokens", "generation_config.thinking_level"}
+SAFE_DOMAINS = {"googleapis.com", "generativelanguage.googleapis.com", "google.ai.generativelanguage"}
+# Google's diagnostic prose can interpolate user data. Preserve technical wording
+# only; unrecognized text is not safe even when it contains no email or number.
+DIAGNOSTIC_WORDS = frozenset("""
+    a about accepts access adult allowed an api argument arguments aspect audio authentication
+    available base64 be billing block blocked body by bytes can cannot capability client
+    configuration contains content convert could credentials data decode decoded dimension dimensions
+    disabled does duration empty enabled endpoint error exceed exceeded expected field fields
+    file for format found from generation given greater has have height image images in
+    gemini incompatible input inputs invalid is jpeg jpg json key less limit location malformed
+    match media mime mime_type missing model models must name no not of on only omni operation options
+    or order out output parameter parameters payload permission pixel pixels png policy
+    precondition prohibited provided quota range ratio reached region rejected request required
+    resolution resource response response_format restricted restrictive safety seconds service shape size
+    store submit support supported text than the this to token tokens too triggers type
+    unauthorized unexpected unknown unrecognized unsupported use value values video was
+    webp were width with without you your aspect_ratio generation_config max_output_tokens
+    thinking_level invalid_argument failed_precondition permission_denied resource_exhausted
+""".split())
+PRIVATE_TEXT = re.compile(
+    r"(?i)\b(?:https?://|data:|gs://|s3://|file:|bearer\s+|basic\s+)\S+"
+    r"|[^\s,;]+@[^\s,;]+|[\"\x60][^\"\x60\n]*[\"\x60]|(?<!\w)'[^'\n]*'"
+    r"|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b|\S*[A-Za-z0-9+/=_-]{24,}\S*"
+)
+PROSE_TOKEN = re.compile(r"[A-Za-z_][A-Za-z_0-9]*|\s+|[.,:;!?()]|[^\s.,:;!?()]+")
+REDACTED = "[redacted]"
 FORMATS = tuple({"type": "video", "aspect_ratio": p.request_ratio,
                  "resolution": p.request_resolution, "duration": f"{p.seconds}s"}
                 for p in PROFILES.values())
@@ -57,32 +82,118 @@ def bounded_body(response, limit, *, deadline=None):
     return bytes(body)
 
 
-def _safe_rejection(response, deadline):
-    """Keep canonical codes, never free-form messages or description fields."""
+def _safe_rejection(response, deadline, *, key, payload):
+    """Project Google errors to bounded, redacted diagnostic data (never return it to MAX)."""
+    prompt = payload["input"][1]["text"]
+    sent_tokens = frozenset(re.findall(r"[A-Za-z0-9_-]+", prompt.casefold()))
+    source = payload["input"][0]["data"]
+
+    def private(value):
+        return (value.casefold() in sent_tokens or value == key
+                or len(key) >= 8 and key in value
+                or len(value) >= 12 and value in source
+                or re.match(r"(?i)(?:AIza[A-Za-z0-9_-]{20,}|sk[-_]|gh[pousr]_)", value))
+
+    def machine(value, pattern=MACHINE_CODE):
+        return value if isinstance(value, str) and pattern.fullmatch(value) and not private(value) else None
+
+    def prose(value, limit):
+        if not isinstance(value, str) or not value:
+            return None
+        # A copied prompt or credential must not survive even if made up of technical words.
+        for sensitive in (prompt, key):
+            if sensitive:
+                value = re.sub(r"(?<!\w)" + re.escape(sensitive) + r"(?!\w)", "\x00",
+                               value, flags=re.IGNORECASE)
+        value = PRIVATE_TEXT.sub("\x00", value)
+        parts = []
+        for token in PROSE_TOKEN.findall(value[:2048]):
+            if token.isspace():
+                parts.append(" ")
+            elif token.lower() in DIAGNOSTIC_WORDS or token in ".,:;!?()":
+                parts.append(token)
+            elif not parts or parts[-1] != REDACTED:
+                parts.append(REDACTED)
+        result = re.sub(r"(?:\[redacted\]\s*){2,}", REDACTED + " ", "".join(parts)).strip()
+        return result if len(result) <= limit else result[:limit].rsplit(" ", 1)[0] + " ..."
+
+    def field_path(value):
+        if not isinstance(value, str) or len(value) > 80:
+            return None
+        return value if re.sub(r"\[\d{1,2}\]", "", value) in SAFE_FIELDS else None
+
+    headers = ("x-goog-request-id", "x-google-request-id", "x-request-id")
+    request_id = next((rid for h in headers if (rid := machine(response.headers.get(h), REQUEST_ID))), None)
+    diagnostic = {
+        "gemini_code": "-", "gemini_error_code": None, "gemini_reason": "-", "gemini_fields": "-",
+        "gemini_message": None, "gemini_details": [], "gemini_request_id": request_id,
+    }
     try:
         body = json.loads(bounded_body(response, MAX_ERROR, deadline=deadline))
         error = body.get("error")
-        status = error.get("status", error.get("code", ""))
-        status = status.upper() if isinstance(status, str) else ""
-        fields, reasons = set(), set()
-        details = error.get("details", [])
-        for item in details if isinstance(details, list) else ():
-            if not isinstance(item, dict):
-                continue
-            reason = item.get("reason")
-            if isinstance(reason, str) and reason in SAFE_CODES:
-                reasons.add(reason)
-            violations = item.get("fieldViolations", [])
-            for entry in violations if isinstance(violations, list) else ():
-                field = entry.get("field") if isinstance(entry, dict) else None
-                if isinstance(field, str):
-                    field = re.sub(r"\[\d+\]", "", field)
-                    if field in SAFE_FIELDS:
-                        fields.add(field)
-        return (status if status in SAFE_CODES else "-", ",".join(sorted(reasons)) or "-",
-                ",".join(sorted(fields)) or "-")
+        if not isinstance(error, dict):
+            return diagnostic
     except (httpx.HTTPError, ValueError, TimeoutError, TypeError, AttributeError, RecursionError):
-        return "-", "-", "-"
+        return diagnostic
+
+    code = error.get("code")
+    code = code if type(code) is int and 0 <= code <= 999 else machine(code)
+    diagnostic.update(gemini_code=machine(error.get("status")) or code or "-",
+                      gemini_error_code=code, gemini_message=prose(error.get("message"), 512))
+    fields, reasons = set(), set()
+    details = error.get("details")
+    for item in details[:8] if isinstance(details, list) else ():
+        if not isinstance(item, dict):
+            continue
+        detail = {}
+        kind = machine(item.get("@type"), RPC_TYPE)
+        if kind:
+            detail["@type"] = kind
+        if kind == "type.googleapis.com/google.rpc.RequestInfo" and not diagnostic["gemini_request_id"]:
+            diagnostic["gemini_request_id"] = machine(item.get("requestId"), REQUEST_ID)
+        if reason := machine(item.get("reason")):
+            detail["reason"] = reason
+            reasons.add(reason)
+        if isinstance(item.get("domain"), str) and item["domain"] in SAFE_DOMAINS:
+            detail["domain"] = item["domain"]
+        for label in ("message", "description"):
+            if value := prose(item.get(label), 160):
+                detail[label] = value
+        if kind == "type.googleapis.com/google.rpc.RetryInfo":
+            delay = item.get("retryDelay")
+            if isinstance(delay, str) and re.fullmatch(r"[0-9]{1,6}(?:\.[0-9]{1,9})?s", delay):
+                detail["retryDelay"] = delay
+        # Do not log ErrorInfo metadata, subjects, serving data, URLs or unknown
+        # fields: those can contain entire prompts, identities or file payloads.
+        for bucket in ("fieldViolations", "violations"):
+            entries = item.get(bucket)
+            if not isinstance(entries, list):
+                continue
+            safe_entries = []
+            for entry in entries[:6]:
+                if not isinstance(entry, dict):
+                    continue
+                safe = {}
+                if field := field_path(entry.get("field")):
+                    safe["field"] = field
+                    fields.add(re.sub(r"\[\d+\]", "", field))
+                if description := prose(entry.get("description"), 160):
+                    safe["description"] = description
+                if reason := machine(entry.get("reason")):
+                    safe["reason"] = reason
+                if safe:
+                    safe_entries.append(safe)
+            if safe_entries:
+                detail[bucket] = safe_entries
+        if detail:
+            logged = diagnostic["gemini_details"]
+            if len(json.dumps([*logged, detail], ensure_ascii=True)) > 1800:
+                diagnostic["gemini_details_truncated"] = True
+            else:
+                logged.append(detail)
+    diagnostic.update(gemini_reason=",".join(sorted(reasons))[:255] or "-",
+                      gemini_fields=",".join(sorted(fields))[:255] or "-")
+    return diagnostic
 
 
 def _payload(raw):
@@ -134,12 +245,9 @@ class VideoGateway:
                                                      "Accept-Encoding": "identity"}, **kwargs) as reply:
                 if reply.status_code != 200:
                     if trace:
-                        code, reason, fields = _safe_rejection(reply, deadline)
-                        rid = reply.headers.get("x-request-id", "")
+                        error_fields = _safe_rejection(reply, deadline, key=self._key, payload=kwargs["json"])
                         trace.emit("gemini_video_upstream", "rejected", http_status=reply.status_code,
-                                   gemini_operation_id=operation, gemini_code=code, gemini_reason=reason,
-                                   gemini_fields=fields,
-                                   gemini_request_id=rid if re.fullmatch(r"[a-zA-Z0-9_-]{1,80}", rid) else None)
+                                   gemini_operation_id=operation, **error_fields)
                     return reply.status_code if reply.status_code in REJECTIONS else 502, b"{}"
                 raw = bounded_body(reply, limit, deadline=deadline)
                 if trace:
