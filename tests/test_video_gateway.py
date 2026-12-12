@@ -94,6 +94,32 @@ class VideoGatewayTests(unittest.TestCase):
         self.assertIsInstance(item["duration_ms"], int)
         self.assertEqual(len(self.seen), 1)
 
+    def test_only_confirmed_content_block_reaches_adapter_as_a_fixed_signal(self):
+        private = "private-user-description"
+        response = httpx.Response(400, json={"error": {
+            "code": "content_blocked", "message": f"Input blocked: images containing minors. {private}"}})
+        gate = VideoGateway("synthetic.auth", state=self.state, client_factory=self.client(response))
+        journal = self.root / "diagnostics.jsonl"
+        with patch.dict("os.environ", {"RAVUNA_AI_DIAGNOSTICS_LOG": str(journal)}):
+            status, body = gate.generate(OPERATION, payload())
+        self.assertEqual((status, body), (400, b'{"code":"content_blocked"}'))
+        self.assertIn("images containing minors", journal.read_text())
+        self.assertNotIn(private, journal.read_text())
+        self.assertEqual(gate.generate(OPERATION, payload())[0], 409)
+        self.assertEqual(len(self.seen), 1)
+        source = self.root / "source.jpg"
+        source.write_bytes(JPEG)
+        for data, reason in [(body, "content_blocked"), (b"{}", "http_400"),
+                             (body + b"unexpected", "http_400")]:
+            with self.client(httpx.Response(400, content=data))() as client:
+                adapter = RemoteGeminiOmni.__new__(RemoteGeminiOmni)
+                adapter._client = client
+                with patch.object(adapter, "_target", return_value=("https://gateway.invalid", {}, True, 10)):
+                    with self.assertRaises(VideoProviderError) as error:
+                        adapter.generate(source, "synthetic", operation_id=OPERATION)
+                self.assertEqual(str(error.exception), reason)
+                self.assertFalse(error.exception.unknown)
+
     def test_google_message_details_code_and_request_id_are_bounded_and_redacted(self):
         private = "Мария Alice Sample example@example.org +7-921-333-22-11"
         image = base64.b64encode(JPEG).decode()

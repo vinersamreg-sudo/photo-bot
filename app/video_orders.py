@@ -25,6 +25,7 @@ from app.video_provider import VideoProviderError
 
 TERMS_VERSION = "video-test-v2"
 REAL_TERMS_VERSION = "video-real-v1"
+VIDEO_RETURN_PREFIX = "videoorder_"
 LEGACY_PRICE_MINOR = 14_900
 MAX_INPUT_BYTES = 8 * 1024 * 1024
 PAYMENT_WINDOW = timedelta(minutes=30)
@@ -569,6 +570,11 @@ class VideoOrders:
         with self.db.transaction() as con:
             if con.execute("""UPDATE video_jobs SET state=?,reason=? WHERE id=?
                               AND state IN ('running','sending')""", (state, reason, key)).rowcount:
+                # Only a definitive upstream input rejection releases this hold.
+                # A timeout, ambiguous response or delivery failure may have incurred a charge.
+                if state == "failed" and reason == "content_blocked":
+                    con.execute("""UPDATE video_jobs SET reserved_micros=0,cost_micros=0
+                                   WHERE id=? AND cost_micros IS NULL""", (key,))
                 invoice = con.execute("SELECT paid_invoice_id FROM video_jobs WHERE id=?", (key,)).fetchone()[0]
                 code = reason if re.fullmatch(r"[a-z0-9_]{1,60}", reason) else "video_failure"
                 self._alert(con, invoice, code, self.clock().isoformat())
@@ -592,7 +598,7 @@ class VideoOrders:
         """One outbound attempt. Unknown MAX acknowledgement stays visible in admin."""
         audience = "IN" if buyer else "NOT IN"
         with self.db.transaction() as con:
-            alert = con.execute(f"""SELECT a.invoice_id,a.code,u.platform_user_id FROM video_alerts a
+            alert = con.execute(f"""SELECT a.invoice_id,a.code,u.platform_user_id,j.reason FROM video_alerts a
                                  JOIN video_checkouts c ON c.invoice_id=a.invoice_id
                                  JOIN video_jobs j ON j.id=c.job_id JOIN users u ON u.id=j.user_id
                                  WHERE {self._scope} AND a.attempted_at IS NULL
@@ -607,7 +613,9 @@ class VideoOrders:
             key = (alert["invoice_id"], alert["code"])
             con.execute("UPDATE video_alerts SET attempted_at=? WHERE invoice_id=? AND code=?",
                         (self.clock().isoformat(), *key))
-        if send(alert["platform_user_id"] if buyer else key[0], key[1]):
+        notice = ("buyer_blocked" if buyer and key[1] == "buyer_review" and alert["reason"] == "content_blocked"
+                  else key[1])
+        if send(alert["platform_user_id"] if buyer else key[0], notice):
             with self.db.transaction() as con:
                 con.execute("UPDATE video_alerts SET sent_at=? WHERE invoice_id=? AND code=?",
                             (self.clock().isoformat(), *key))
