@@ -165,11 +165,18 @@ class AdminJournal:
             expense = dict(connection.execute(f"""SELECT COALESCE(SUM(cost_micros),0) AS metered,
                 COALESCE(SUM(CASE WHEN start_day IS NOT NULL AND cost_micros IS NULL THEN 1 ELSE 0 END),0)
                     AS unmetered FROM video_jobs j WHERE {scope}""").fetchone())
+            timings = {}
+            for name in ("queue_ms", "elapsed_ms", "export_ms", "delivery_ms"):
+                if name in fields:
+                    count, average = connection.execute(
+                        f"SELECT COUNT({name}),AVG({name}) FROM video_jobs j WHERE {scope}").fetchone()
+                    if count:
+                        timings[name] = (count, round(average))
             alerts = [dict(row) for row in connection.execute(f"""SELECT a.invoice_id,a.code,a.attempted_at,a.sent_at
                       FROM video_alerts a JOIN video_checkouts c ON a.invoice_id=c.invoice_id
-                      JOIN video_jobs j ON j.id=c.job_id WHERE {scope}
+                      JOIN video_jobs j ON j.id=c.job_id WHERE {scope} AND a.code NOT IN ('buyer_paid','buyer_review')
                       ORDER BY a.created_at DESC,a.invoice_id DESC LIMIT 50""")]
-        return {"orders": orders, **payments, **expense, "alerts": alerts, "live": live}
+        return {"orders": orders, **payments, **expense, "alerts": alerts, "live": live, "timings": timings}
 
     def get(self, attempt_id: str) -> Optional[dict[str, Any]]:
         if not ATTEMPT_ID_RE.fullmatch(attempt_id):
@@ -354,6 +361,11 @@ def render_video_summary(stats: dict[str, Any]) -> bytes:
                      f"{'отправлено' if a['sent_at'] else 'результат отправки неизвестен' if a['attempted_at'] else 'ожидает отправки'}</li>"
                      for a in stats["alerts"])
     spend = f"{stats['metered'] // 1_000_000}.{stats['metered'] % 1_000_000:06d}"
+    labels = {"queue_ms": "Ожидание в очереди", "elapsed_ms": "Запрос к Gemini",
+              "export_ms": "Экспорт MP4", "delivery_ms": "Доставка в MAX"}
+    timings = "".join(f"<li>{labels[name]}: {ms/1000:.2f} с (измерений: {count})</li>"
+                      for name, (count, ms) in stats.get("timings", {}).items())
+    timing_section = f"<h2>Среднее по измеренным этапам</h2><ul>{timings}</ul>" if timings else ""
     return _page("Видеозаказы", "<main class='shell'><a class='back' href='/'>← Журнал фото</a>"
                  f"<h1>Видеозаказы · {'боевые заказы' if stats.get('live') else 'песочница'}</h1>"
                  f"<p>Тариф новых заказов: {price_label()} за видео.</p>"
@@ -362,7 +374,7 @@ def render_video_summary(stats: dict[str, Any]) -> bytes:
                  f"после возвратов: {rub(stats['gross'] - stats['refunds'])}.</p>"
                  f"<p>Расходы по подтверждённому usage: {spend} USD; "
                  f"начатых заказов без известной стоимости: {stats['unmetered']}.</p>"
-                 f"<ul>{jobs}</ul><h2>Последние уведомления</h2><ul>{alerts}</ul></main>")
+                 f"<ul>{jobs}</ul>{timing_section}<h2>Последние уведомления</h2><ul>{alerts}</ul></main>")
 
 
 def render_detail(attempt: dict[str, Any]) -> bytes:

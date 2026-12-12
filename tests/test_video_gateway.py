@@ -68,6 +68,32 @@ class VideoGatewayTests(unittest.TestCase):
         gateway = VideoGateway("synthetic.auth", client_factory=self.client(httpx.Response(429, text="hidden")))
         self.assertEqual(gateway.metadata(), (429, b"{}"))
 
+    def test_paid_upstream_400_is_traced_safely_and_cannot_replay_after_restart(self):
+        private = "private-user-description"
+        response = httpx.Response(400, headers={"x-request-id": "fixture-request-123"}, json={
+            "error": {"status": "INVALID_ARGUMENT", "message": private, "details": [
+                {"reason": "PROHIBITED_CONTENT", "metadata": {"source": private}},
+                {"fieldViolations": [{"field": "input[0].mime_type", "description": private},
+                                     {"field": private, "description": private}]},
+            ]},
+        })
+        factory = self.client(response)
+        with patch.dict("os.environ", {"RAVUNA_AI_DIAGNOSTICS_LOG": str(self.root / "diagnostics.jsonl")}):
+            gate = VideoGateway("synthetic.auth", state=self.state, client_factory=factory)
+            self.assertEqual(gate.generate(OPERATION, payload()), (400, b"{}"))
+            self.assertEqual(VideoGateway("synthetic.auth", state=self.state, client_factory=factory)
+                             .generate(OPERATION, payload()), (409, b"{}"))
+        raw = (self.root / "diagnostics.jsonl").read_text()
+        self.assertNotIn(private, raw)
+        self.assertNotIn("synthetic.auth", raw)
+        item = json.loads(raw)
+        self.assertEqual((item["gemini_operation_id"], item["http_status"], item["gemini_code"],
+                          item["gemini_reason"], item["gemini_fields"], item["gemini_request_id"]),
+                         (OPERATION, 400, "INVALID_ARGUMENT", "PROHIBITED_CONTENT",
+                          "input.mime_type", "fixture-request-123"))
+        self.assertIsInstance(item["duration_ms"], int)
+        self.assertEqual(len(self.seen), 1)
+
     def test_live_calls_only_mtls_gateway_and_never_retries_or_redirects(self):
         settings = Settings(base_dir=self.root, app_env="production", openai_api_key="",
                             openai_image_model="fixture", video_gateway_approved=True,

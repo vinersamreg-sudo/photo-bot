@@ -22,6 +22,8 @@ from app.video_provider import GeminiOmni, RemoteGeminiOmni
 
 LOG = logging.getLogger(__name__)
 BACK = Button("← В главное меню", "nav:back:main")
+EXAMPLE = Button("Посмотреть пример", "video:example")
+PAID_REVIEW = "Оплата получена, но заказ не удалось завершить автоматически. Повторно платить не нужно."
 RETIRED_SCREENS = {"video_subject", "video_agree", "video_profile", "video_audio", "video_voice"}
 DEMO_NAME = {"general": "archive", "archive": "archive", "together": "couple", "card": "new-year",
              "shoot": "photoshoot", "wb": "wildberries", "ozon": "ozon", "ad": "coffee"}
@@ -50,9 +52,9 @@ class VideoFlow:
                     and s.payment_webhook_enabled and s.payment_webhook_listener_enabled
                     and not s.max_poll_observe_only)
 
-    def send(self, actor, text, buttons, step, context=None):
+    def send(self, actor, text, buttons, step, context=None, *, fresh=False):
         self.app._send_message(actor, text, (*buttons, BACK), screen="video_" + step,
-                               context=context or {})
+                               context=context or {}, force_new_message=fresh, notify=fresh)
 
     def handle(self, event, dialog):
         actor = event.user_id
@@ -130,6 +132,8 @@ class VideoFlow:
             if kind not in KINDS:
                 return True
             self._profile(actor, dialog, kind, PROFILE_CHOICES.get(kind, (DEFAULT_PROFILE,))[0])
+        elif action == "video:example" and current_step in {"video_pd", "video_source", "video_brief"}:
+            self._example(actor, context)
         elif action.startswith("video:doc:") and current_step == "video_pd":
             policy = self._matching_policy(context)
             if (policy
@@ -201,7 +205,7 @@ class VideoFlow:
         acceptance_id = self._pd_acceptance(actor, policy)
         if not acceptance_id:
             text, buttons = document_choices(self.app.database, actor, policy, "gemini_video", "video:doc:")
-            self.send(actor, text, buttons, "pd", context)
+            self.send(actor, text, (*buttons, EXAMPLE), "pd", context)
             return
         with self.app.database.read() as connection:
             agreed_at = connection.execute(
@@ -228,7 +232,7 @@ class VideoFlow:
         opening = notice + "\n\n" if notice else context.get("opening", "")
         if context["terms"] != REAL_TERMS_VERSION:
             self.send(actor, opening + VIDEO_INTAKE + "\nВ тестовом режиме используйте синтетическое изображение.",
-                      (), "source", context)
+                      (EXAMPLE,), "source", context)
             return
         with self.app.database.read() as con:
             choices = con.execute("""SELECT v.id,i.title FROM gallery_versions v JOIN gallery_items i
@@ -239,20 +243,25 @@ class VideoFlow:
         upload = VIDEO_INTAKE + "\nИспользуйте фото, на которое у вас есть необходимые права и согласия."
         if choices:
             upload += " Можно выбрать работу с открытым оригиналом."
-        self.send(actor, opening + upload, buttons, "source", context)
+        self.send(actor, opening + upload, (EXAMPLE, *buttons), "source", context)
+
+    def _example(self, actor, context):
+        media_root = self.app.settings.data_dir / "video-demo"
+        demo_name = ("ozon-square" if context.get("profile") == "ozon-square-v1"
+                     else DEMO_NAME.get(context.get("kind"), ""))
+        demo = media_root / (demo_name + "-demo.mp4")
+        if (demo_name and not media_root.is_symlink() and demo.is_file() and not demo.is_symlink()
+                and demo.resolve().parent == media_root.resolve()):
+            try:
+                if self.app.transport.send_video_file_once(
+                    actor, demo, f"Пример видео, созданного ИИ. Одно видео — {price_label()}."):
+                    return
+            except MaxTransportError:
+                LOG.info("Video demo temporarily unavailable")
+        self.app.transport.send_message(actor, "Пример сейчас недоступен. Вы можете продолжить заказ.", ())
 
     def _profile(self, actor, dialog, kind, profile):
         title, desc = KINDS[kind]
-        media_root = self.app.settings.data_dir / "video-demo"
-        demo_name = "ozon-square" if profile == "ozon-square-v1" else DEMO_NAME[kind]
-        demo = media_root / (demo_name + "-demo.mp4")
-        if (not media_root.is_symlink() and demo.is_file() and not demo.is_symlink()
-                and demo.resolve().parent == media_root.resolve()):
-            try:
-                self.app.transport.send_video_file_once(
-                    actor, demo, f"Пример видео, созданного ИИ. Одно видео — {price_label()}.")
-            except MaxTransportError:
-                LOG.info("Video demo temporarily unavailable")
         unified = video_consent(self.app.settings) if self.jobs.production else None
         opening = f"{title} · {price_label()}\n{PROFILES[profile].description}\n\n{desc}\n\n"
         context = {"kind": kind, "profile": profile, "opening": opening}
@@ -306,7 +315,7 @@ class VideoFlow:
             if not notice and context.get("brief"):
                 self._checkout(actor, dialog, context, context["brief"])
             else:
-                self.send(actor, (notice + "\n\n" if notice else "") + VIDEO_BRIEF, (), "brief", context)
+                self.send(actor, (notice + "\n\n" if notice else "") + VIDEO_BRIEF, (EXAMPLE,), "brief", context)
         else:
             if context.get("brief"):
                 notice = (notice + " " if notice else "") + "Описание сохранено. Прикрепите фотографию."
@@ -334,11 +343,11 @@ class VideoFlow:
             self._continue_intake(actor, dialog, {**context, "source": None},
                                   "Не удалось подготовить заказ. Прикрепите фото заново.")
             return
-        self._present_order(actor, row)
+        self._present_order(actor, row, fresh=True)
 
-    def _present_order(self, actor, row, *, renew_failed=False):
+    def _present_order(self, actor, row, *, renew_failed=False, fresh=False):
         token = row["token"]
-        check = Button("Проверить оплату и видео", "video:status:" + token)
+        check = Button("Статус заказа", "video:status:" + token)
         controls = (check,)
         if row["terms_version"] == REAL_TERMS_VERSION and not row["transfer_revoked_at"]:
             controls += (Button("Остановить обработку этого заказа", "video:revoke:" + token),)
@@ -363,8 +372,8 @@ class VideoFlow:
             if active:
                 if row["terms_version"] == REAL_TERMS_VERSION:
                     buttons += (Button("Публичная оферта", OFFER_URL),)
-                self.send(actor, f"{summary}\nРазовая оплата, не подписка. "
-                          "После оплаты подготовим видео в течение 24 часов.", buttons, "order")
+                self.send(actor, f"{summary}\nРазовая оплата, не подписка. Готовое видео придёт в этот чат.",
+                          buttons, "order", fresh=fresh)
             else:
                 message = "Ссылка недоступна. Если деньги списались, не платите повторно."
                 if row["source_purged_at"]:
@@ -384,7 +393,7 @@ class VideoFlow:
                 "sending": "Видео отправляется в этот чат.",
                 "delivered": "Видео уже отправлено в этот чат.",
                 "refunded": "Возврат подтверждён.",
-            }.get(row["state"], "Оплаченное право сохранено. Нужна проверка поддержки. Не платите повторно.")
+            }.get(row["state"], PAID_REVIEW)
             self.send(actor, status, controls, "order")
 
 
@@ -414,7 +423,11 @@ class VideoWorker:
             try:
                 if owner and (self.jobs.production or s.video_enabled):
                     self.jobs.alert_one(lambda invoice, code: self.app.transport.send_message(
-                        owner, f"Ravuna Video · {label}. Счёт №{invoice}: {code}. Проверьте раздел видео в админке.", ()))
+                        owner, f"Ravuna Video · {label}. Счёт №{invoice}: {code}. Проверьте раздел видео в админке.", ()),
+                        skip_buyer=owner)
+                self.jobs.notify_buyer_one(lambda actor, code: self.app.transport.send_message(
+                    actor, ("Оплата получена. Заказ принят — готовое видео пришлём сюда автоматически."
+                            if code == "buyer_paid" else PAID_REVIEW), (), notify=True))
                 if time.monotonic() >= next_retention:
                     next_retention = time.monotonic() + 3600
                     self.jobs.purge_eligible_media()

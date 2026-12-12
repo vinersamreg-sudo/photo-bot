@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import time
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -53,6 +54,7 @@ CREATE TABLE IF NOT EXISTS video_jobs (
     reason TEXT, delivery_message_id TEXT, delivered_at TEXT,
     start_day TEXT, reserved_micros INTEGER NOT NULL DEFAULT 0,
     cost_micros INTEGER, usage_json TEXT, elapsed_ms INTEGER,
+    queue_ms INTEGER, export_ms INTEGER, delivery_ms INTEGER,
     profile TEXT NOT NULL DEFAULT 'vertical-v1', audio_mode TEXT NOT NULL DEFAULT 'natural',
     voice_text TEXT NOT NULL DEFAULT '', paid_invoice_id INTEGER, source_purged_at TEXT,
     transfer_consent TEXT, transfer_revoked_at TEXT,
@@ -140,6 +142,7 @@ class VideoOrders:
             for name, kind in (("paid_invoice_id", "INTEGER"), ("source_purged_at", "TEXT"),
                                ("transfer_consent", "TEXT"), ("transfer_revoked_at", "TEXT"),
                                ("environment", "TEXT NOT NULL DEFAULT 'sandbox' CHECK(environment IN ('sandbox','live'))"),
+                               ("queue_ms", "INTEGER"), ("export_ms", "INTEGER"), ("delivery_ms", "INTEGER"),
                                ("cancelled_at", "TEXT")):
                 if name not in existing:
                     con.execute(f"ALTER TABLE video_jobs ADD COLUMN {name} {kind}")
@@ -448,6 +451,7 @@ class VideoOrders:
                 con.execute("""UPDATE video_jobs SET paid_at=?,paid_invoice_id=?,provider_payment_digest=?,state=?,reason=?
                                WHERE id=? AND paid_at IS NULL""",
                             (now, invoice, notice.event_digest, "review" if code else "queued", code, row["id"]))
+                self._alert(con, invoice, "buyer_paid", now)
                 if code:
                     self._alert(con, invoice, code, now)
         return 200, f"OK{invoice}"
@@ -487,8 +491,9 @@ class VideoOrders:
                 reserve = PROFILES[job["profile"]].reserve_micros
                 if spent + reserve > limit:
                     return None
-                con.execute("UPDATE video_jobs SET state='running',start_day=?,reserved_micros=? WHERE id=?",
-                            (day, reserve, job["id"]))
+                wait_ms = max(0, round((self.clock() - datetime.fromisoformat(job["paid_at"])).total_seconds() * 1000))
+                con.execute("""UPDATE video_jobs SET state='running',start_day=?,reserved_micros=?,queue_ms=?
+                               WHERE id=?""", (day, reserve, wait_ms, job["id"]))
             return job
 
     def generate_one(self, adapter, *, exporter=None):
@@ -512,7 +517,14 @@ class VideoOrders:
                         or not self.settings.video_provider_enabled):
                     self._failure(key, "review", "transfer_blocked")
                     return
-            result = adapter.generate(image, prompt, profile, operation_id=key)
+            started = time.monotonic()
+            try:
+                result = adapter.generate(image, prompt, profile, operation_id=key)
+            except Exception:
+                with self.db.transaction() as con:
+                    con.execute("UPDATE video_jobs SET elapsed_ms=? WHERE id=? AND state='running'",
+                                (round((time.monotonic()-started)*1000), key))
+                raise
             with self.db.transaction() as con:
                 con.execute("""UPDATE video_jobs SET usage_json=?,cost_micros=?,elapsed_ms=?
                                WHERE id=? AND state='running'""",
@@ -522,7 +534,13 @@ class VideoOrders:
                 file.write(result.mp4)
                 file.flush()
                 os.fsync(file.fileno())
-            self._export(key, profile, job["audio_mode"], exporter)
+            started = time.monotonic()
+            try:
+                self._export(key, profile, job["audio_mode"], exporter)
+            finally:
+                with self.db.transaction() as con:
+                    con.execute("UPDATE video_jobs SET export_ms=? WHERE id=? AND state='running'",
+                                (round((time.monotonic()-started)*1000), key))
         except VideoProviderError as exc:
             self._failure(key, "review" if exc.unknown else "failed", str(exc))
         except VideoExportError as exc:
@@ -560,20 +578,36 @@ class VideoOrders:
         if invoice is not None:
             con.execute("INSERT OR IGNORE INTO video_alerts(invoice_id,code,created_at) VALUES(?,?,?)",
                         (invoice, code, now))
+            if code not in {"buyer_paid", "buyer_review", "duplicate_payment"}:
+                con.execute("INSERT OR IGNORE INTO video_alerts(invoice_id,code,created_at) VALUES(?,?,?)",
+                            (invoice, "buyer_review", now))
 
-    def alert_one(self, send):
+    def alert_one(self, send, *, skip_buyer=None):
+        self._send_alert(send, buyer=False, skip_buyer=skip_buyer)
+
+    def notify_buyer_one(self, send):
+        self._send_alert(send, buyer=True)
+
+    def _send_alert(self, send, *, buyer, skip_buyer=None):
         """One outbound attempt. Unknown MAX acknowledgement stays visible in admin."""
+        audience = "IN" if buyer else "NOT IN"
         with self.db.transaction() as con:
-            alert = con.execute(f"""SELECT a.invoice_id,a.code FROM video_alerts a
+            alert = con.execute(f"""SELECT a.invoice_id,a.code,u.platform_user_id FROM video_alerts a
                                  JOIN video_checkouts c ON c.invoice_id=a.invoice_id
-                                 JOIN video_jobs j ON j.id=c.job_id WHERE {self._scope} AND a.attempted_at IS NULL
-                                 ORDER BY a.created_at,a.invoice_id LIMIT 1""").fetchone()
+                                 JOIN video_jobs j ON j.id=c.job_id JOIN users u ON u.id=j.user_id
+                                 WHERE {self._scope} AND a.attempted_at IS NULL
+                                 AND a.code {audience} ('buyer_paid','buyer_review')
+                                 AND (? IS NULL OR u.platform_user_id<>?)
+                                 AND (a.code <> 'buyer_paid' OR j.state <> 'refunded')
+                                 AND (a.code <> 'buyer_review' OR j.state IN ('failed','review','delivery_review'))
+                                 ORDER BY a.created_at,a.invoice_id,a.code LIMIT 1""",
+                                (skip_buyer, skip_buyer)).fetchone()
             if not alert:
                 return
             key = (alert["invoice_id"], alert["code"])
             con.execute("UPDATE video_alerts SET attempted_at=? WHERE invoice_id=? AND code=?",
                         (self.clock().isoformat(), *key))
-        if send(*key):
+        if send(alert["platform_user_id"] if buyer else key[0], key[1]):
             with self.db.transaction() as con:
                 con.execute("UPDATE video_alerts SET sent_at=? WHERE invoice_id=? AND code=?",
                             (self.clock().isoformat(), *key))
@@ -588,16 +622,21 @@ class VideoOrders:
                 con.execute("UPDATE video_jobs SET state='sending' WHERE id=? AND state='generated'", (row["id"],))
         if row is None:
             return
+        started = time.monotonic()
         try:
             mid = send(row["platform_user_id"], self._file(row["id"], ".mp4"))
             if not mid:
                 raise ValueError("No MAX acknowledgement")
         except Exception:
+            with self.db.transaction() as con:
+                con.execute("UPDATE video_jobs SET delivery_ms=? WHERE id=? AND state='sending'",
+                            (round((time.monotonic()-started)*1000), row["id"]))
             self._failure(row["id"], "delivery_review", "max_ack_unknown")
         else:
             with self.db.transaction() as con:
-                con.execute("""UPDATE video_jobs SET state='delivered',delivery_message_id=?,delivered_at=?
-                               WHERE id=? AND state='sending'""", (mid, self.clock().isoformat(), row["id"]))
+                con.execute("""UPDATE video_jobs SET state='delivered',delivery_message_id=?,delivered_at=?,delivery_ms=?
+                               WHERE id=? AND state='sending'""",
+                            (mid, self.clock().isoformat(), round((time.monotonic()-started)*1000), row["id"]))
 
     def mark_manual_refund(self, invoice, evidence):
         """Reconcile a provider-confirmed manual refund; never requests money movement."""
