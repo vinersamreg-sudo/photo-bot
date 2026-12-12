@@ -27,6 +27,8 @@ MAX_METADATA = 64 * 1024
 MAX_ERROR = 16 * 1024
 PROVIDER_TIMEOUT = 300.0
 REJECTIONS = {400, 401, 403, 404, 429}
+# A single fixed signal, never Google's response body or diagnostic fields.
+BLOCKED_INPUT = b'{"code":"content_blocked"}'
 MACHINE_CODE = re.compile(r"(?=.{1,63}\Z)(?:[A-Z][A-Z0-9_]*|[a-z][a-z0-9]*_[a-z0-9_]+)")
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 RPC_TYPE = re.compile(r"type\.googleapis\.com/google\.rpc\.[A-Z][A-Za-z]{1,39}")
@@ -41,6 +43,8 @@ DIAGNOSTIC_WORDS = frozenset("""
     a about accepts access adult allowed an api argument arguments aspect audio authentication
     available base64 be billing block blocked body by bytes can cannot capability client
     configuration contains content convert could credentials data decode decoded dimension dimensions
+    age child children depicting containing detect detected generate generating minor minors people
+    person persons recognizable real regional restrictions country countries eea
     disabled does duration empty enabled endpoint error exceed exceeded expected field fields
     file for format found from generation given greater has have height image images in
     gemini incompatible input inputs invalid is jpeg jpg json key less limit location malformed
@@ -248,6 +252,9 @@ class VideoGateway:
                         error_fields = _safe_rejection(reply, deadline, key=self._key, payload=kwargs["json"])
                         trace.emit("gemini_video_upstream", "rejected", http_status=reply.status_code,
                                    gemini_operation_id=operation, **error_fields)
+                        if reply.status_code == 400 and "content_blocked" in (
+                                error_fields["gemini_code"], error_fields["gemini_error_code"]):
+                            return 400, BLOCKED_INPUT
                     return reply.status_code if reply.status_code in REJECTIONS else 502, b"{}"
                 raw = bounded_body(reply, limit, deadline=deadline)
                 if trace:

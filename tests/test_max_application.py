@@ -405,6 +405,44 @@ class MaxApplicationTests(TestCase):
             order = conn.execute("SELECT kind, instruction, price_minor, paid_at FROM video_jobs").fetchone()
         self.assertEqual(tuple(order), ("general", "Итоговое описание, без звука.", 19900, None))
 
+    def test_video_return_deeplink_only_reads_the_existing_order_for_its_owner(self):
+        self.settings = replace(
+            self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+            max_public_access_enabled=True, video_enabled=True, video_provider_enabled=True, video_daily_budget_cents=60,
+            gemini_api_key="not-used",
+        )
+        self.app, payment = self.paid_application()
+        self.app.handle(self.event("bot_started"))
+        self.callback("video:menu")
+        self.callback("video:kind:general")
+        with patch("app.video_orders.export_available", return_value=True):
+            self.app.handle(self.event("message_created", text="Лёгкое движение камеры.",
+                                       image_url="https://iu.oneme.ru/source"))
+        with self.database.read() as conn:
+            order = conn.execute("SELECT * FROM video_jobs").fetchone()
+        invoice, token = order["invoice_id"], order["token"]
+        payload = "videoorder_" + token
+        screen = self.app.ui.current("u1")
+        self.app.handle(replace(self.event("bot_started"), start_payload=payload))
+        self.assertIn("не платите повторно", self.transport.messages[-1][1])
+        self.assertFalse(self.transport.messages[-1][2])
+        self.assertIsNone(payment.video.row(invoice=invoice)["paid_at"])
+        signature = hashlib.sha256(f"199.00:{invoice}:two:Shp_order={token}".encode()).hexdigest()
+        self.assertEqual(payment.video.accept({"InvId": str(invoice), "OutSum": "199.00",
+                                               "Shp_order": token, "SignatureValue": signature})[0], 200)
+        self.app.handle(replace(self.event("bot_started"), start_payload=payload))
+        self.assertEqual(self.app.ui.current("u1"), screen)
+        self.assertIn("Оплата подтверждена", self.transport.messages[-1][1])
+        group_count = len(self.transport.messages) + len(self.transport.edits)
+        self.app.handle(replace(self.event("bot_started"), start_payload=payload, recipient_chat_type="chat"))
+        self.assertEqual(len(self.transport.messages) + len(self.transport.edits), group_count)
+        self.app.handle(replace(self.event("bot_started"), start_payload=payload,
+                                user_id="intruder", chat_id="intruder-chat"))
+        self.assertIn("Не удалось открыть этот заказ", self.transport.messages[-1][1])
+        self.assertEqual(payment.video.row(invoice=invoice)["state"], "queued")
+        with self.database.read() as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM video_checkouts").fetchone()[0], 1)
+
     @skipUnless(video_export_available(), "FFmpeg needed for the loopback video lifecycle")
     def test_video_loopback_sandbox_from_max_to_delivered_mp4(self):
         self.settings = replace(

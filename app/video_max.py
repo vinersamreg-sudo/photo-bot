@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import re
 import threading
 import time
 from pathlib import Path
@@ -16,14 +17,19 @@ from app.max_transport import MaxTransportError
 from app.pd_consent import (
     OFFER_REVISION, OFFER_URL, accept_document, accepted, document_choices, offer_accepted, video_consent,
 )
-from app.video_orders import KINDS, MAX_INPUT_BYTES, REAL_TERMS_VERSION, TERMS_VERSION, VideoCheckoutUnavailable
+from app.video_orders import (
+    KINDS, MAX_INPUT_BYTES, REAL_TERMS_VERSION, TERMS_VERSION, VIDEO_RETURN_PREFIX, VideoCheckoutUnavailable,
+)
 from app.video_profiles import AUDIO_LABELS, DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES, price_label
 from app.video_provider import GeminiOmni, RemoteGeminiOmni
 
 LOG = logging.getLogger(__name__)
 BACK = Button("← В главное меню", "nav:back:main")
 EXAMPLE = Button("Посмотреть пример", "video:example")
-PAID_REVIEW = "Оплата получена, но заказ не удалось завершить автоматически. Повторно платить не нужно."
+PAID_REVIEW = ("Оплата получена. Не удалось завершить заказ автоматически. "
+               "Проверим заказ и сообщим в этом чате. Повторно платить не нужно.")
+BLOCKED_REVIEW = ("Не удалось создать видео: фото или описание не прошли проверку. "
+                  "Оплата получена. Проверим заказ для полного возврата. Повторно платить не нужно.")
 RETIRED_SCREENS = {"video_subject", "video_agree", "video_profile", "video_audio", "video_voice"}
 DEMO_NAME = {"general": "archive", "archive": "archive", "together": "couple", "card": "new-year",
              "shoot": "photoshoot", "wb": "wildberries", "ozon": "ozon", "ad": "coffee"}
@@ -34,8 +40,21 @@ VIDEO_BRIEF = (
     "🎬 Опишите желаемое видео\n\n"
     "Расскажите, что должно происходить в видео.\n"
     "При желании укажите музыку, звуки или текст, который нужно произнести.\n\n"
-    "Например:\nдевочка танцует, вокруг падает снег, играет новогодняя музыка."
+    "Например:\nдевушка танцует, вокруг падает снег, играет новогодняя музыка."
 )
+
+
+def paid_status(row):
+    if row["state"] == "failed" and row["reason"] == "content_blocked":
+        return BLOCKED_REVIEW
+    return {
+        "queued": "Оплата подтверждена. Заказ принят — видео пришлём сюда автоматически.",
+        "running": "Видео создаётся.",
+        "generated": "Видео готово и ожидает отправки.",
+        "sending": "Видео отправляется в этот чат.",
+        "delivered": "Видео уже отправлено в этот чат.",
+        "refunded": "Возврат подтверждён.",
+    }.get(row["state"], PAID_REVIEW)
 
 
 class VideoFlow:
@@ -60,8 +79,24 @@ class VideoFlow:
         actor = event.user_id
         _, action = parse_versioned_action(event.callback_payload or "")
         is_video_action = event.event_type == "message_callback" and action.startswith("video:")
+        start = event.start_payload or ""
+        is_order_return = event.event_type == "bot_started" and start.startswith(VIDEO_RETURN_PREFIX)
         if event.recipient_chat_type not in {None, "dialog"}:
-            return is_video_action  # Suppress old or forged video callbacks.
+            return is_video_action or is_order_return  # Do not expose order status outside private chats.
+        if is_order_return:
+            token = start.removeprefix(VIDEO_RETURN_PREFIX)
+            row = (self.jobs.owned(dialog.user_id, token)
+                   if self.jobs and re.fullmatch(r"[a-f0-9]{32}", token) else None)
+            # A browser can return before ResultURL, or during another order.
+            # Never offer to pay again or replace the active dialog on a return.
+            if not row:
+                status = "Не удалось открыть этот заказ. Проверьте раздел «Мои заказы видео» в чате Ravuna."
+            elif not row["paid_at"]:
+                status = "Оплата пока не подтверждена. Если деньги списались, не платите повторно. Сообщим в этом чате."
+            else:
+                status = paid_status(row)
+            self.app.transport.send_message(actor, status, ())
+            return True
         current = self.app.ui.current(actor)
         history_action = action == "video:orders" or action.startswith(("video:status:", "video:revoke:", "video:cancel:"))
         if not self.allowed(actor) and not (self.jobs and is_video_action and history_action):
@@ -386,15 +421,7 @@ class VideoFlow:
                     message += " Сейчас обновить её не удалось."
                 self.send(actor, message, actions, "order")
         else:
-            status = {
-                "queued": "Оплата подтверждена. Видео в очереди.",
-                "running": "Видео создаётся.",
-                "generated": "Видео готово и ожидает отправки.",
-                "sending": "Видео отправляется в этот чат.",
-                "delivered": "Видео уже отправлено в этот чат.",
-                "refunded": "Возврат подтверждён.",
-            }.get(row["state"], PAID_REVIEW)
-            self.send(actor, status, controls, "order")
+            self.send(actor, paid_status(row), controls, "order")
 
 
 class VideoWorker:
@@ -427,7 +454,8 @@ class VideoWorker:
                         skip_buyer=owner)
                 self.jobs.notify_buyer_one(lambda actor, code: self.app.transport.send_message(
                     actor, ("Оплата получена. Заказ принят — готовое видео пришлём сюда автоматически."
-                            if code == "buyer_paid" else PAID_REVIEW), (), notify=True))
+                            if code == "buyer_paid" else BLOCKED_REVIEW if code == "buyer_blocked" else PAID_REVIEW),
+                    (), notify=True))
                 if time.monotonic() >= next_retention:
                     next_retention = time.monotonic() + 3600
                     self.jobs.purge_eligible_media()

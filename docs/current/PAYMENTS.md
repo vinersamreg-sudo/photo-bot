@@ -65,6 +65,9 @@ only the first. Duplicate callbacks are idempotent. Do not retry an uncertain
 Gemini or MAX submission; recover an existing local MP4 or reconcile the
 order individually. Unknown spend counts at least the reserved value on
 the UTC submission day and does not freeze unrelated orders indefinitely.
+Only a confirmed upstream HTTP 400 `content_blocked` releases the Gemini
+spend hold as unbilled. Keep the paid order for review and full refund if
+unfulfilled. Do not retry or change the buyer's payment from a rejection.
 Unstarted paid orders over 24 hours go to review, never a new charge.
 
 `python -m app.video_operator` checks a video order, re-exports a confirmed
@@ -124,8 +127,12 @@ target if MAX delivery was missed. ResultURL remains the only confirmation.
 
 SuccessURL/FailURL browser handlers only read order state, append bounded journey
 diagnostics and show server state. Close the in-app window to resume the
-existing chat. The optional HTTPS link is a plain bot link, not a forced
+existing chat. For photos the optional HTTPS link is a plain bot link, not a forced
 redirect. Only explicit recovery carries a start payload (MAX may ask to start).
+For video, the optional link carries the checkout token in a `videoorder_`
+start payload. MAX returns its status privately to the buyer without another
+payment link, even when the browser arrives before ResultURL;
+closing the payment window is still the primary way to resume the open chat.
 Static cabinet fallback pages cannot infer payment status. Browser hits are
 not evidence of chat delivery; absence of a hit is not evidence of failure.
 They never confirm a payment, change order state, grant credits or consume an

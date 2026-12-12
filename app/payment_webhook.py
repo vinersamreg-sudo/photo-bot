@@ -17,6 +17,7 @@ from app.payments import (
     PaymentStatus,
     PaymentUnavailable,
 )
+from app.video_orders import VIDEO_RETURN_PREFIX
 
 
 LOGGER = logging.getLogger(__name__)
@@ -76,12 +77,9 @@ class PaymentWebhookServer:
                 status_url: str | None = None,
                 action_url: str | None = None,
                 action_label: str = "Обновить состояние",
-                auto_open: bool = False,
             ) -> None:
-                nonce = secrets.token_urlsafe(18) if action_url and auto_open else None
-                action_id = ' id="ravuna-return"' if nonce else ""
                 action = (
-                    f'<p><a{action_id} href="{escape(action_url, quote=True)}">'
+                    f'<p><a href="{escape(action_url, quote=True)}">'
                     f"{escape(action_label)}</a></p>"
                     if action_url else ""
                 )
@@ -95,11 +93,6 @@ class PaymentWebhookServer:
                     f'<p><a href="{escape(status_url, quote=True)}">Проверить статус здесь</a></p>'
                     if status_url else ""
                 )
-                automatic = (
-                    f'<script nonce="{nonce}">setTimeout(function(){{'
-                    'if(!document.hidden){location.replace(document.getElementById("ravuna-return").href);}'
-                    '},300);</script>' if nonce else ""
-                )
                 body = (
                     "<!doctype html><html lang=\"ru\"><head><meta charset=\"utf-8\">"
                     '<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -107,7 +100,7 @@ class PaymentWebhookServer:
                     'h1{font-size:1.5rem}a,summary{display:inline-block;padding:.6rem 0}</style>'
                     f"<title>{escape(title)}</title></head><body>"
                     f"<main><h1>{escape(title)}</h1><p>{escape(message)}</p>{action}{check}{recovery}</main>"
-                    f"{automatic}</body></html>"
+                    "</body></html>"
                 ).encode("utf-8")
                 self.send_response(status)
                 self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -115,9 +108,8 @@ class PaymentWebhookServer:
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("X-Content-Type-Options", "nosniff")
-                scripts = f"script-src 'nonce-{nonce}'; " if nonce else ""
-                self.send_header("Content-Security-Policy", "default-src 'none'; " + scripts
-                                 + "style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
+                self.send_header("Content-Security-Policy", "default-src 'none'; "
+                                 "style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'")
                 self.end_headers()
                 self.wfile.write(body)
 
@@ -218,8 +210,11 @@ class PaymentWebhookServer:
                             title, message = ("Оплата пока не подтверждена",
                                               "Вернитесь в чат Ravuna. Если деньги списались, не платите повторно.")
                         self._page(
-                            200, title, message + " Если MAX не открылся, нажмите кнопку ниже.",
-                            action_url=chat, action_label="Открыть Ravuna в MAX", auto_open=(kind == "success"),
+                            200, title, message + " Если оплата открыта внутри MAX, закройте окно кнопкой ×: "
+                            "под ним уже открыт чат Ravuna. Если вы в Safari, переключитесь обратно в MAX. "
+                            "В чате можно открыть «Мои заказы видео» и проверить этот заказ.",
+                            action_url=owner.service.bot_link(VIDEO_RETURN_PREFIX + token),
+                            action_label="Открыть этот видеозаказ в MAX",
                         )
                     return True
                 try:
