@@ -28,6 +28,7 @@ from PIL import Image, ImageOps
 from app.ai_diagnostics import (OBSERVED, Trace, attempt_number, fault, image_meta,
                                 status_code, upstream_fields)
 from app.domain import PolicyRejectedError, ProviderQuotaError, ProviderResult, ProviderTimeoutError, ProviderUnavailableError
+from app.ai_refusals import safe_reason
 from app.image_provider import OpenAIImageProvider, _resolve_output_size
 from app.video_gateway import MAX_REQUEST as VIDEO_MAX_REQUEST
 from app.video_gateway import VIDEO_GENERATE, VIDEO_METADATA, VideoGateway
@@ -169,7 +170,10 @@ class Gateway:
                 category = "invalid_or_lost_response"
             trace.emit("openai_result", category, attempt, sent,
                        **(upstream | {k: v for k, v in failure.items() if v is not None and v != {}}))
-            reply = 422, _json({"error": error})
+            data = {"error": error}
+            if isinstance(exc, PolicyRejectedError) and (reason := safe_reason(exc.reason)):
+                data["reason"] = reason
+            reply = 422, _json(data)
         finally:
             OBSERVED.reset(token)
         self.last = operation, digest, reply, time.monotonic() + 90
@@ -452,7 +456,8 @@ class RemoteImageProvider:
             except HTTPError as exc:
                 with exc:
                     try:
-                        code = json.loads(exc.read(1024)).get("error") if exc.code == 422 else None
+                        error = json.loads(exc.read(1024)) if exc.code == 422 else {}
+                        code = error.get("error")
                     except (ValueError, AttributeError):
                         code = None
                 category = {"policy": "policy", "quota": "upstream_quota", "timeout": "timeout",
@@ -463,6 +468,9 @@ class RemoteImageProvider:
                                 if exc.code in {400, 404, 413, 415} else "gateway_error")
                 trace.emit("gateway_result", category, attempt + 1, attempt_started,
                            gateway_http_status=exc.code, exception_class=type(exc).__name__)
+                if code == "policy":
+                    raise PolicyRejectedError("AI gateway request rejected",
+                                              reason=safe_reason(error.get("reason"))) from None
                 raise FAILURES.get(code if isinstance(code, str) else "", ProviderUnavailableError)("AI gateway request rejected") from None
             except (OSError, TimeoutError) as exc:
                 # Reuse the identical operation and body. Server-side receipts

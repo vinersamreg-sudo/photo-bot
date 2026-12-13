@@ -30,6 +30,7 @@ from app.domain import (
     ProviderUnavailableError,
 )
 from app.ai_diagnostics import OBSERVED, note_upstream
+from app.ai_refusals import refusal_reason
 
 
 class ImageProvider(Protocol):
@@ -71,6 +72,15 @@ def _provider_error_code(exc: OpenAIError) -> str | None:
         if body.get("code"):
             return str(body["code"])
     return None
+
+
+def _policy_error(exc: BadRequestError, prompt: str) -> PolicyRejectedError:
+    body = getattr(exc, "body", None)
+    error = body if isinstance(body, dict) else {}
+    if isinstance(error.get("error"), dict):
+        error = error["error"]
+    return PolicyRejectedError("The image request was rejected by provider policy",
+                               reason=refusal_reason(error, prompt))
 
 
 class OpenAIImageProvider:
@@ -173,7 +183,7 @@ class OpenAIImageProvider:
             if _provider_error_code(exc) in {
                 "moderation_blocked", "content_policy_violation",
             }:
-                raise PolicyRejectedError("The image request was rejected by provider policy") from exc
+                raise _policy_error(exc, prompt) from exc
             raise ProviderUnavailableError("Image provider rejected the request") from exc
         except OpenAIError as exc:
             raise ProviderUnavailableError("Image provider request failed") from exc
@@ -308,18 +318,26 @@ class OpenAIResponsesImageProvider:
             if _provider_error_code(exc) in {
                 "moderation_blocked", "content_policy_violation",
             }:
-                raise PolicyRejectedError("The image request was rejected by provider policy") from exc
+                raise _policy_error(exc, prompt) from exc
             raise ProviderUnavailableError("Responses image provider rejected the context") from exc
         except OpenAIError as exc:
             raise ProviderUnavailableError("Responses image provider request failed") from exc
 
         encoded = None
+        refusal = None
         for item in getattr(response, "output", ()) or ():
+            if self._field(item, "type") == "message":
+                for part in self._field(item, "content") or ():
+                    if self._field(part, "type") == "refusal":
+                        refusal = self._field(part, "refusal") or ""
             if self._field(item, "type") == "image_generation_call":
                 encoded = self._field(item, "result")
                 if encoded:
                     break
         if not encoded:
+            if refusal is not None:
+                raise PolicyRejectedError("The image provider returned a refusal",
+                                          reason=refusal_reason({"message": refusal}, prompt))
             raise ProviderUnavailableError("Responses image provider returned no image bytes")
         usage_object = getattr(response, "usage", None)
         if hasattr(usage_object, "model_dump"):

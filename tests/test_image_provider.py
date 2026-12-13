@@ -290,6 +290,23 @@ class OpenAIImageProviderTests(TestCase):
             ).edit(source, "test")
             self.assertEqual(result.retries, 2)
 
+    def test_moderation_reason_uses_structured_provider_data_not_prompt(self):
+        response = httpx.Response(400, request=httpx.Request("POST", "https://api.invalid"))
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "source.png"
+            Image.new("RGB", (32, 32), "white").save(source)
+            for categories, expected in [(["violence"], "violence"), ([], "input"), (["other"], "input")]:
+                details = {"moderation_stage": "input", "categories": categories}
+                error = BadRequestError("blocked", response=response, body={
+                    "code": "moderation_blocked", "moderation_details": details,
+                    "message": "Input blocked: images containing minors. private@example.org",
+                })
+                provider = OpenAIImageProvider(SimpleNamespace(images=FailingImages(error)), "gpt-image-2")
+                with self.assertRaises(PolicyRejectedError) as rejected:
+                    provider.edit(source, "images containing minors")
+                self.assertEqual(rejected.exception.reason, expected)
+                self.assertNotIn("private", str(rejected.exception))
+
     def test_provider_errors_are_mapped_to_stable_product_categories(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / "source.png"

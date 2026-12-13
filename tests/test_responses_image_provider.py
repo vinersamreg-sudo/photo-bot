@@ -172,6 +172,16 @@ class ResponsesImageProviderTests(TestCase):
                 self.source, "Preserve identity.", self.context
             )
 
+    def test_explicit_text_refusal_does_not_trigger_paid_fallback(self):
+        responses = RawResponses(self.image_bytes)
+        responses.parse = lambda: SimpleNamespace(output=[
+            {"type": "message", "content": [{"type": "refusal", "refusal":
+                "I can't generate copyrighted characters. private@example.org"}]}])
+        with self.assertRaises(PolicyRejectedError) as rejected:
+            self._provider(responses).edit_with_context(self.source, "test", self.context)
+        self.assertEqual(rejected.exception.reason, "characters")
+        self.assertNotIn("private", str(rejected.exception))
+
     def test_09_missing_response_id_is_classified_for_fallback(self) -> None:
         with self.assertRaises(ProviderUnavailableError):
             self._provider(RawResponses(self.image_bytes, response_id=None)).edit_with_context(

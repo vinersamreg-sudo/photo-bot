@@ -15,7 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from app.video_profiles import DEFAULT_PROFILE, PROFILES, VideoProfile
-from app.video_gateway import (BLOCKED_INPUT, MAX_RESPONSE, MODEL, OPERATION_ID, PROVIDER_TIMEOUT,
+from app.video_gateway import (BLOCKED_CODES, MAX_RESPONSE, MODEL, OPERATION_ID, PROVIDER_TIMEOUT,
                                UPSTREAM_GENERATE, VIDEO_GENERATE, bounded_body)
 
 
@@ -92,11 +92,11 @@ class GeminiOmni:
                 status = response.status_code
                 if status == 400 and isinstance(self, RemoteGeminiOmni):
                     try:
-                        reason = bounded_body(response, len(BLOCKED_INPUT), deadline=started + timeout)
+                        reason = bounded_body(response, max(map(len, BLOCKED_CODES)), deadline=started + timeout)
                     except (httpx.HTTPError, ValueError, TimeoutError):
                         reason = None  # An unreadable error is not proof of a content block.
-                    if reason == BLOCKED_INPUT:
-                        raise VideoProviderError("content_blocked", unknown=False)
+                    if reason in BLOCKED_CODES:
+                        raise VideoProviderError(BLOCKED_CODES[reason], unknown=False)
                 if status in {400, 401, 403, 404, 429}:
                     raise VideoProviderError(f"http_{status}", unknown=False)
                 if status != 200:

@@ -446,11 +446,36 @@ class VideoPilotTests(unittest.TestCase):
         for _ in range(3):
             self.jobs.notify_buyer_one(buyer)
             self.jobs.alert_one(admin)
-        self.assertEqual([x.args[1] for x in buyer.call_args_list], ["buyer_paid", "buyer_blocked"])
+        self.assertEqual([x.args[1] for x in buyer.call_args_list], ["buyer_paid", "content_blocked"])
         admin.assert_called_once_with(order["invoice_id"], "content_blocked")
         self.assertNotEqual(self.order()["id"], order["id"])
         self.assertTrue(self.jobs.mark_manual_refund(order["invoice_id"], "synthetic-confirmation"))
         self.assertEqual(paid_status(self.jobs.row(invoice=order["invoice_id"])), "Возврат подтверждён.")
+
+    def test_specific_refusal_matches_paid_status_after_recovery(self):
+        from app.video_max import buyer_notice, paid_status
+        order = self.order("general")
+        self.jobs.accept(self.signed(order))
+        adapter = Mock()
+        adapter.generate.side_effect = VideoProviderError("content_blocked_minors", unknown=False)
+        self.jobs.generate_one(adapter)
+        self.jobs.recover()
+        self.jobs.accept(self.signed(order))
+        self.jobs.generate_one(adapter)
+        adapter.generate.assert_called_once()
+        row = self.jobs.row(invoice=order["invoice_id"])
+        self.assertEqual((row["state"], row["reserved_micros"]), ("failed", 0))
+        notices = []
+        for _ in range(3):
+            self.jobs.notify_buyer_one(lambda actor, code: notices.append(buyer_notice(code)) or True)
+        self.assertEqual(len(notices), 2)
+        self.assertEqual(notices[1], paid_status(row))
+        self.assertIn("несовершеннолетних", notices[1])
+        self.assertIn("только взрослые", notices[1])
+        self.assertIn("Повторно платить не нужно", notices[1])
+        self.assertNotIn("content_blocked", notices[1])
+        self.assertNotIn("несовершеннолетних", buyer_notice("content_blocked"))
+        self.assertNotIn("несовершеннолетних", buyer_notice("content_blocked_minors_fake"))
 
     def test_timeout_and_interrupted_delivery_never_replay(self):
         row = self.order()

@@ -4123,6 +4123,27 @@ class MaxApplicationTests(TestCase):
             )
         self.assertEqual(self.store.get("u1").state, "gallery")
 
+    def test_policy_refusal_allows_a_changed_description_without_an_extra_debit(self):
+        self.onboard_to_prompt()
+        self.provider.fail = PolicyRejectedError("provider diagnostic", reason="characters")
+        event = self.event("message_created", text="Первое описание")
+        self.app.handle(event)
+        self.app.handle(event)
+        text = self.transport.edits[-1][1]
+        self.assertIn("авторским правом", text)
+        self.assertIn("Попытка не списана", text)
+        self.assertNotIn("provider diagnostic", text)
+        self.assertEqual(self.store.get("u1").state, "waiting_for_prompt")
+        self.provider.fail = None
+        self.clock.advance(2)
+        self.app.handle(self.event("message_created", text="Добавь снег"))
+        with self.database.read() as connection:
+            statuses = connection.execute("SELECT status FROM generation_attempts ORDER BY created_at").fetchall()
+            used = connection.execute("SELECT successful_generations FROM demo_sessions").fetchone()[0]
+        self.assertEqual(len(statuses), 2)
+        self.assertEqual(statuses[0][0], "rejected_policy")
+        self.assertEqual(used, 1)
+
     def test_send_failure_and_technical_failure_do_not_debit(self) -> None:
         self.onboard_to_prompt()
         self.transport.image_delivery = False
@@ -4189,7 +4210,13 @@ class MaxApplicationTests(TestCase):
             ),
             (
                 PolicyRejectedError("technical"),
-                "Это изображение или запрос нельзя обработать. Попробуйте изменить описание.",
+                "ИИ отклонил запрос, но не уточнил причину. "
+                "Попробуйте другое фото или измените описание.\n\nПопытка не списана.",
+            ),
+            (
+                PolicyRejectedError("private reason", reason="characters"),
+                "ИИ не может использовать в этой сцене персонажей, защищённых авторским правом. "
+                "Попробуйте описать своего персонажа: его внешность, одежду и движения.\n\nПопытка не списана.",
             ),
             (
                 ProviderInvalidRequestError("technical"),

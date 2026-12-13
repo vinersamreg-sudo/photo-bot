@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import base64
 import binascii
-import json
 import mimetypes
+import re
 import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -13,6 +13,7 @@ from typing import Any, Iterable, Mapping
 import httpx
 from PIL import Image, ImageOps
 
+from app.ai_refusals import gemini_block, refusal_reason
 from app.domain import (
     PolicyRejectedError,
     ProviderInvalidRequestError,
@@ -26,10 +27,6 @@ from app.domain import (
 GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com"
 _ASPECT_RATIOS = (
     "1:1", "2:3", "3:2", "3:4", "4:3", "4:5", "5:4", "9:16", "16:9", "21:9"
-)
-_POLICY_MARKERS = (
-    "policy", "safety", "blocked", "prohibited", "not supported", "refus",
-    "политик", "безопасност", "отклон", "не поддерж",
 )
 
 
@@ -77,13 +74,6 @@ def _response_format(
     if output_format in {"png", "jpeg"}:
         result["mime_type"] = f"image/{output_format}"
     return result
-
-
-def _mapping_text(value: Any) -> str:
-    try:
-        return json.dumps(value, ensure_ascii=False).casefold()
-    except (TypeError, ValueError):
-        return str(value).casefold()
 
 
 def _walk_image_blocks(value: Any) -> Iterable[str]:
@@ -211,13 +201,12 @@ class GeminiImageProvider:
         except (ValueError, TypeError) as exc:
             raise ProviderUnavailableError("Image provider returned invalid JSON") from exc
         if response.status_code >= 400:
-            details = _mapping_text(payload)
+            error = payload.get("error") if isinstance(payload, dict) else None
             if response.status_code == 429:
                 raise ProviderQuotaError("Image provider quota is unavailable")
-            if response.status_code in {400, 403} and any(
-                marker in details for marker in _POLICY_MARKERS
-            ):
-                raise PolicyRejectedError("The image request was rejected by provider policy")
+            if response.status_code in {400, 403} and isinstance(error, dict) and gemini_block(error):
+                raise PolicyRejectedError("The image request was rejected by provider policy",
+                                          reason=refusal_reason(error, prompt))
             if response.status_code in {400, 422}:
                 raise ProviderInvalidRequestError("Image provider rejected an invalid request")
             raise ProviderUnavailableError(
@@ -228,8 +217,13 @@ class GeminiImageProvider:
         encoded = _output_image_data(payload)
         if not encoded:
             output_text = _output_text(payload)
-            if output_text:
-                raise PolicyRejectedError("The image provider returned a text refusal")
+            if re.search(r"^(?:(?:sorry|i'm sorry|извините)[,.]?\s+)?"
+                         r"(?:(?:i cannot|i can't|i can’t|unable to) (?:perform|generate|create|edit|process|help|comply)"
+                         r"|blocked by (?:policy|safety)|не могу (?:выполнить|создать|обработать|помочь))\b",
+                         output_text, re.IGNORECASE) and not re.search(
+                             r"timeout|server error|temporar|network|временно|ошибк\w* сервер", output_text, re.IGNORECASE):
+                raise PolicyRejectedError("The image provider returned a text refusal",
+                                          reason=refusal_reason({"message": output_text}, prompt))
             raise ProviderUnavailableError("Image provider returned no image bytes")
         try:
             image_bytes = base64.b64decode(encoded, validate=True)

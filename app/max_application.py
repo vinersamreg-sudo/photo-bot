@@ -13,6 +13,7 @@ from typing import Optional, Protocol, Sequence
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
+from app.ai_refusals import photo_refusal
 from app.attribution import AttributionService, parse_start_payload
 from app.config import Settings
 from app.commerce import (
@@ -546,10 +547,7 @@ class MaxApplication:
             )
             return
         if isinstance(exc, PolicyRejectedError):
-            self._send_error(
-                event.user_id,
-                "Это изображение или запрос нельзя обработать. Попробуйте изменить описание.",
-            )
+            self._send_error(event.user_id, photo_refusal(exc.reason))
             return
         if isinstance(exc, ProviderInvalidRequestError):
             self._send_error(

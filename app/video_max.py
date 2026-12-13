@@ -17,6 +17,7 @@ from app.max_transport import MaxTransportError
 from app.pd_consent import (
     OFFER_REVISION, OFFER_URL, accept_document, accepted, document_choices, offer_accepted, video_consent,
 )
+from app.ai_refusals import VIDEO_BLOCKS, explanation
 from app.video_orders import (
     KINDS, MAX_INPUT_BYTES, REAL_TERMS_VERSION, TERMS_VERSION, VIDEO_RETURN_PREFIX, VideoCheckoutUnavailable,
 )
@@ -28,8 +29,6 @@ BACK = Button("← В главное меню", "nav:back:main")
 EXAMPLE = Button("Посмотреть пример", "video:example")
 PAID_REVIEW = ("Оплата получена. Не удалось завершить заказ автоматически. "
                "Проверим заказ и сообщим в этом чате. Повторно платить не нужно.")
-BLOCKED_REVIEW = ("Не удалось создать видео: фото или описание не прошли проверку. "
-                  "Оплата получена. Проверим заказ для полного возврата. Повторно платить не нужно.")
 RETIRED_SCREENS = {"video_subject", "video_agree", "video_profile", "video_audio", "video_voice"}
 DEMO_NAME = {"general": "archive", "archive": "archive", "together": "couple", "card": "new-year",
              "shoot": "photoshoot", "wb": "wildberries", "ozon": "ozon", "ad": "coffee"}
@@ -44,9 +43,18 @@ VIDEO_BRIEF = (
 )
 
 
+def buyer_notice(code):
+    if code == "buyer_paid":
+        return "Оплата получена. Заказ принят — готовое видео пришлём сюда автоматически."
+    if code in VIDEO_BLOCKS:
+        return (f"Видео не создано. {explanation(VIDEO_BLOCKS[code])}\n\n"
+                "Оплата получена. Проверим заказ для полного возврата. Повторно платить не нужно.")
+    return PAID_REVIEW
+
+
 def paid_status(row):
-    if row["state"] == "failed" and row["reason"] == "content_blocked":
-        return BLOCKED_REVIEW
+    if row["state"] == "failed" and row["reason"] in VIDEO_BLOCKS:
+        return buyer_notice(row["reason"])
     return {
         "queued": "Оплата подтверждена. Заказ принят — видео пришлём сюда автоматически.",
         "running": "Видео создаётся.",
@@ -453,9 +461,7 @@ class VideoWorker:
                         owner, f"Ravuna Video · {label}. Счёт №{invoice}: {code}. Проверьте раздел видео в админке.", ()),
                         skip_buyer=owner)
                 self.jobs.notify_buyer_one(lambda actor, code: self.app.transport.send_message(
-                    actor, ("Оплата получена. Заказ принят — готовое видео пришлём сюда автоматически."
-                            if code == "buyer_paid" else BLOCKED_REVIEW if code == "buyer_blocked" else PAID_REVIEW),
-                    (), notify=True))
+                    actor, buyer_notice(code), (), notify=True))
                 if time.monotonic() >= next_retention:
                     next_retention = time.monotonic() + 3600
                     self.jobs.purge_eligible_media()
