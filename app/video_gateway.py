@@ -11,6 +11,7 @@ from contextlib import closing
 import httpx
 
 from app.ai_diagnostics import Trace
+from app.ai_refusals import VIDEO_BLOCKS, gemini_block, refusal_reason
 from app.video_profiles import PROFILES
 
 MODEL = "gemini-omni-1.2-flash"
@@ -27,8 +28,9 @@ MAX_METADATA = 64 * 1024
 MAX_ERROR = 16 * 1024
 PROVIDER_TIMEOUT = 300.0
 REJECTIONS = {400, 401, 403, 404, 429}
-# A single fixed signal, never Google's response body or diagnostic fields.
-BLOCKED_INPUT = b'{"code":"content_blocked"}'
+# Closed wire vocabulary including the original generic response.
+BLOCKED_REPLIES = {code: ('{"code":"' + code + '"}').encode("ascii") for code in VIDEO_BLOCKS}
+BLOCKED_CODES = {wire: code for code, wire in BLOCKED_REPLIES.items()}
 MACHINE_CODE = re.compile(r"(?=.{1,63}\Z)(?:[A-Z][A-Z0-9_]*|[a-z][a-z0-9]*_[a-z0-9_]+)")
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{1,80}")
 RPC_TYPE = re.compile(r"type\.googleapis\.com/google\.rpc\.[A-Z][A-Za-z]{1,39}")
@@ -136,9 +138,9 @@ def _safe_rejection(response, deadline, *, key, payload):
         body = json.loads(bounded_body(response, MAX_ERROR, deadline=deadline))
         error = body.get("error")
         if not isinstance(error, dict):
-            return diagnostic
+            return diagnostic, None
     except (httpx.HTTPError, ValueError, TimeoutError, TypeError, AttributeError, RecursionError):
-        return diagnostic
+        return diagnostic, None
 
     code = error.get("code")
     code = code if type(code) is int and 0 <= code <= 999 else machine(code)
@@ -197,7 +199,11 @@ def _safe_rejection(response, deadline, *, key, payload):
                 logged.append(detail)
     diagnostic.update(gemini_reason=",".join(sorted(reasons))[:255] or "-",
                       gemini_fields=",".join(sorted(fields))[:255] or "-")
-    return diagnostic
+    blocked = None
+    if response.status_code == 400 and (code := gemini_block(error)):
+        reason = refusal_reason(error, prompt)
+        blocked = BLOCKED_REPLIES[f"{code}_{reason}" if reason else code]
+    return diagnostic, blocked
 
 
 def _payload(raw):
@@ -249,12 +255,11 @@ class VideoGateway:
                                                      "Accept-Encoding": "identity"}, **kwargs) as reply:
                 if reply.status_code != 200:
                     if trace:
-                        error_fields = _safe_rejection(reply, deadline, key=self._key, payload=kwargs["json"])
+                        error_fields, blocked = _safe_rejection(reply, deadline, key=self._key, payload=kwargs["json"])
                         trace.emit("gemini_video_upstream", "rejected", http_status=reply.status_code,
                                    gemini_operation_id=operation, **error_fields)
-                        if reply.status_code == 400 and "content_blocked" in (
-                                error_fields["gemini_code"], error_fields["gemini_error_code"]):
-                            return 400, BLOCKED_INPUT
+                        if blocked is not None:
+                            return 400, blocked
                     return reply.status_code if reply.status_code in REJECTIONS else 502, b"{}"
                 raw = bounded_body(reply, limit, deadline=deadline)
                 if trace:

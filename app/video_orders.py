@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from PIL import Image, ImageOps
 
+from app.ai_refusals import VIDEO_BLOCKS
 from app.robokassa import RobokassaPaymentRequest
 from app.video_export import VideoExportError, available as export_available, export_video, validate_final
 from app.pd_consent import OFFER_REVISION, accepted, offer_accepted, video_consent
@@ -572,7 +573,7 @@ class VideoOrders:
                               AND state IN ('running','sending')""", (state, reason, key)).rowcount:
                 # Only a definitive upstream input rejection releases this hold.
                 # A timeout, ambiguous response or delivery failure may have incurred a charge.
-                if state == "failed" and reason == "content_blocked":
+                if state == "failed" and reason in VIDEO_BLOCKS and reason.startswith("content_blocked"):
                     con.execute("""UPDATE video_jobs SET reserved_micros=0,cost_micros=0
                                    WHERE id=? AND cost_micros IS NULL""", (key,))
                 invoice = con.execute("SELECT paid_invoice_id FROM video_jobs WHERE id=?", (key,)).fetchone()[0]
@@ -613,7 +614,7 @@ class VideoOrders:
             key = (alert["invoice_id"], alert["code"])
             con.execute("UPDATE video_alerts SET attempted_at=? WHERE invoice_id=? AND code=?",
                         (self.clock().isoformat(), *key))
-        notice = ("buyer_blocked" if buyer and key[1] == "buyer_review" and alert["reason"] == "content_blocked"
+        notice = (alert["reason"] if buyer and key[1] == "buyer_review" and alert["reason"] in VIDEO_BLOCKS
                   else key[1])
         if send(alert["platform_user_id"] if buyer else key[0], notice):
             with self.db.transaction() as con:

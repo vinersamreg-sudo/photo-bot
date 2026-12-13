@@ -102,14 +102,16 @@ class VideoGatewayTests(unittest.TestCase):
         journal = self.root / "diagnostics.jsonl"
         with patch.dict("os.environ", {"RAVUNA_AI_DIAGNOSTICS_LOG": str(journal)}):
             status, body = gate.generate(OPERATION, payload())
-        self.assertEqual((status, body), (400, b'{"code":"content_blocked"}'))
+        self.assertEqual((status, body), (400, b'{"code":"content_blocked_minors"}'))
         self.assertIn("images containing minors", journal.read_text())
         self.assertNotIn(private, journal.read_text())
         self.assertEqual(gate.generate(OPERATION, payload())[0], 409)
         self.assertEqual(len(self.seen), 1)
         source = self.root / "source.jpg"
         source.write_bytes(JPEG)
-        for data, reason in [(body, "content_blocked"), (b"{}", "http_400"),
+        for data, reason in [(body, "content_blocked_minors"), (b"{}", "http_400"),
+                             (b'{"code":"content_blocked"}', "content_blocked"),
+                             (b'{"code":"content_blocked_untrusted"}', "http_400"),
                              (body + b"unexpected", "http_400")]:
             with self.client(httpx.Response(400, content=data))() as client:
                 adapter = RemoteGeminiOmni.__new__(RemoteGeminiOmni)
@@ -119,6 +121,30 @@ class VideoGatewayTests(unittest.TestCase):
                         adapter.generate(source, "synthetic", operation_id=OPERATION)
                 self.assertEqual(str(error.exception), reason)
                 self.assertFalse(error.exception.unknown)
+
+    def test_unexplained_or_technical_rejections_do_not_blame_the_photo(self):
+        prompt = "images containing minors"
+        request = json.loads(payload())
+        request["input"][1]["text"] = prompt + "\nRequired audio: silence"
+        for index, (error, expected) in enumerate([
+            ({"code": "content_blocked", "message": "Input blocked: " + prompt}, b'{"code":"content_blocked"}'),
+            ({"code": "content_blocked", "message": "Input blocked: possibly copyrighted characters"},
+             b'{"code":"content_blocked"}'),
+            ({"code": "content_blocked", "message": "Your request mentions copyrighted characters."},
+             b'{"code":"content_blocked"}'),
+            ({"code": "content_blocked", "message": "Not blocked due to copyright restrictions."},
+             b'{"code":"content_blocked"}'),
+            ({"code": "content_blocked", "message": "I can use copyrighted characters, but not this scene."},
+             b'{"code":"content_blocked"}'),
+            ({"code": "content_blocked", "message": "I can't generate copyrighted characters."},
+             b'{"code":"content_blocked_characters"}'),
+            ({"code": "INVALID_ARGUMENT", "message": "invalid format", "input": prompt}, b"{}"),
+            ({"code": "safety", "details": [{"description": "Blocked due to copyright restrictions"}]},
+             b'{"code":"safety_blocked_copyright"}'),
+        ]):
+            reply = httpx.Response(400, json={"error": error})
+            gateway = VideoGateway("synthetic.auth", state=self.state, client_factory=self.client(reply))
+            self.assertEqual(gateway.generate(f"{index:032x}", json.dumps(request).encode()), (400, expected))
 
     def test_google_message_details_code_and_request_id_are_bounded_and_redacted(self):
         private = "Мария Alice Sample example@example.org +7-921-333-22-11"

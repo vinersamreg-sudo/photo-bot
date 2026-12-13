@@ -159,6 +159,19 @@ class GeminiImageProviderTests(TestCase):
         with self.assertRaisesRegex(PolicyRejectedError, "provider policy"):
             provider.edit(self.source, "test")
 
+    def test_rejection_reason_is_not_inferred_from_echo_or_format_error(self):
+        prompt = "images containing minors"
+        for error, expected in [
+            ({"code": "content_blocked", "message": "Input blocked: " + prompt}, PolicyRejectedError),
+            ({"message": "Format not supported", "input": "blocked by safety policy"}, ProviderInvalidRequestError),
+        ]:
+            with httpx.Client(base_url="https://api.invalid", transport=httpx.MockTransport(
+                lambda req: httpx.Response(400, json={"error": error})
+            )) as client:
+                with self.assertRaises(expected) as result:
+                    GeminiImageProvider(client, "test").edit(self.source, prompt)
+                self.assertIsNone(getattr(result.exception, "reason", None))
+
     def test_invalid_request_has_a_distinct_error(self) -> None:
         client = httpx.Client(
             base_url="https://generativelanguage.googleapis.com",

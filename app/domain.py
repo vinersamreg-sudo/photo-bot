@@ -63,7 +63,9 @@ class IntentAmbiguityError(InvalidInputError):
 
 
 class PolicyRejectedError(DemoError):
-    pass
+    def __init__(self, message: str = "Provider policy rejection", *, reason: str | None = None):
+        super().__init__(message)
+        self.reason = reason
 
 
 class ProviderInvalidRequestError(DemoError):

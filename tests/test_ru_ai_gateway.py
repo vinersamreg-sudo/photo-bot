@@ -200,9 +200,11 @@ class RuAiGatewayTests(TestCase):
                            WatermarkService("ОБРАЗЕЦ", 1024, "JPEG", 82), remote)
         session = demo.start_session("max", "fixture-owner", source)
         initial = demo.commerce.balance(session.user_id).available
-        with patch.object(self.provider, "edit_bytes", side_effect=PolicyRejectedError("not logged")):
-            with self.assertRaises(PolicyRejectedError):
+        with patch.object(self.provider, "edit_bytes", side_effect=PolicyRejectedError("not logged", reason="characters")):
+            with self.assertRaises(PolicyRejectedError) as rejected:
                 demo.generate(session.session_id, "Первый запрос", "fixture-policy")
+        self.assertEqual(rejected.exception.reason, "characters")
+        self.assertNotIn("not logged", str(rejected.exception))
         self.assertEqual(demo.commerce.balance(session.user_id).available, initial)
         first = demo.generate(session.session_id, "Второй запрос", "fixture-success")
         replay = demo.generate(session.session_id, "Второй запрос", "fixture-success")

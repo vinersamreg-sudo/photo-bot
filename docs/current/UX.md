@@ -29,6 +29,17 @@ same package block. The source-only request stays out of «Моих работ»
 processing succeeds. Payment and post-payment processing remain bound to that
 pending request; a previous or latest completed work is never used as fallback.
 
+## AI refusals
+
+For a confirmed refusal MAX explains the reason in Russian and suggests a
+different photo or description. Use only a specific reason supplied by the
+provider, never infer it from the customer's prompt or photo. If no reason
+is given, say so. Do not display raw errors, diagnostics or echoed input.
+An unsuccessful photo edit does not consume an edit. For a paid video the
+notification and order status show the same explanation and explain the
+full refund review without requesting a second payment. Technical failures
+remain separate from refusals.
+
 ## Single-screen shell
 
 For the unified photo/video rollout, one screen has two independent actions:
