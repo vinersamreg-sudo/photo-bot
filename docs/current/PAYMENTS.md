@@ -125,14 +125,17 @@ offers the existing owner-verified refresh action. This check never calls grant
 or delivery logic; a separate explicit resume action can reopen the owned
 target if MAX delivery was missed. ResultURL remains the only confirmation.
 
-SuccessURL/FailURL browser handlers only read order state, append bounded journey
-diagnostics and show server state. Close the in-app window to resume the
-existing chat. For photos the optional HTTPS link is a plain bot link, not a forced
+For photo orders the SuccessURL/FailURL browser handlers read order state,
+append bounded journey diagnostics and show server state. Close the in-app
+window to resume the existing chat. The optional HTTPS link is a plain bot link, not a forced
 redirect. Only explicit recovery carries a start payload (MAX may ask to start).
-For video, the optional link carries the checkout token in a `videoorder_`
-start payload. MAX returns its status privately to the buyer without another
-payment link, even when the browser arrives before ResultURL;
-closing the payment window is still the primary way to resume the open chat.
+For video, the existing browser return endpoint sends a 303 directly to the
+official HTTPS MAX link with only a `videoorder_` start payload. It renders
+no status page when the MAX link is configured and never forwards Robokassa
+query parameters or a Referer. MAX returns the status privately to the buyer
+without another payment link, even before ResultURL. If iOS does not open MAX,
+close the in-app payment window or switch back to MAX. ResultURL drives the
+existing chat independently of the browser.
 Static cabinet fallback pages cannot infer payment status. Browser hits are
 not evidence of chat delivery; absence of a hit is not evidence of failure.
 They never confirm a payment, change order state, grant credits or consume an

@@ -60,8 +60,10 @@ class PaymentWebhookServer:
             def log_message(self, format: str, *args: object) -> None:
                 LOGGER.info("Payment webhook request completed")
 
-            def _empty(self, status: int) -> None:
+            def _empty(self, status: int, *, location: str | None = None) -> None:
                 self.send_response(status)
+                if location is not None:
+                    self.send_header("Location", location)
                 self.send_header("Cache-Control", "no-store")
                 self.send_header("Referrer-Policy", "no-referrer")
                 self.send_header("Content-Length", "0")
@@ -198,6 +200,14 @@ class PaymentWebhookServer:
                                                   "Вернитесь в чат и откройте заказ. Если деньги списались, не платите повторно.")
                             self._page(410, title, message, action_url=chat, action_label="Открыть Ravuna в MAX")
                     else:
+                        # Robokassa adds transaction fields to ReturnURL. Do not
+                        # forward any of them (including the signature) to MAX.
+                        # This redirect cannot mark an order paid: ResultURL
+                        # still owns payment confirmation and chat notification.
+                        target = owner.service.bot_link(VIDEO_RETURN_PREFIX + token)
+                        if target:
+                            self._empty(303, location=target)
+                            return True
                         if state == "refunded":
                             title, message = "Возврат подтверждён", "Повторно платить не нужно."
                         elif paid:
@@ -211,10 +221,7 @@ class PaymentWebhookServer:
                                               "Вернитесь в чат Ravuna. Если деньги списались, не платите повторно.")
                         self._page(
                             200, title, message + " Если оплата открыта внутри MAX, закройте окно кнопкой ×: "
-                            "под ним уже открыт чат Ravuna. Если вы в Safari, переключитесь обратно в MAX. "
-                            "В чате можно открыть «Мои заказы видео» и проверить этот заказ.",
-                            action_url=owner.service.bot_link(VIDEO_RETURN_PREFIX + token),
-                            action_label="Открыть этот видеозаказ в MAX",
+                            "под ним уже открыт чат Ravuna. Если вы в Safari, переключитесь обратно в MAX.",
                         )
                     return True
                 try:

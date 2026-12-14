@@ -405,6 +405,80 @@ class MaxApplicationTests(TestCase):
             order = conn.execute("SELECT kind, instruction, price_minor, paid_at FROM video_jobs").fetchone()
         self.assertEqual(tuple(order), ("general", "Итоговое описание, без звука.", 19900, None))
 
+    def test_video_picker_keeps_the_brief_and_only_uses_owned_unlocked_work(self):
+        manifest = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {
+            "gemini_video": {"name": "Fixture", "geography": "global"},
+            "gemini_photo": {"name": "Fixture", "geography": "global"},
+        }}).encode()
+        (self.settings.data_dir / "pd-consent-policy.json").write_bytes(manifest)
+        stamp = hashlib.sha256(manifest).hexdigest()
+        self.settings = replace(
+            self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+            app_env="production", robokassa_mode="production", robokassa_production_approved=True,
+            video_allowed_user_ids=("u1",), video_enabled=True, video_provider_enabled=True,
+            video_daily_budget_cents=60, video_gateway_approved=True, ai_gateway_url="https://127.0.0.1",
+            ai_gateway_ca="fixture-ca", ai_gateway_cert="fixture-cert", ai_gateway_key="fixture-key",
+            pd_consent_policy_sha256=stamp,
+        )
+        self.demo.settings = self.settings
+        self.app, payment = self.paid_application()
+        self.addCleanup(payment.provider.close)
+        self.app.handle(self.event("bot_started"))
+        user = self.store.get("u1").user_id
+        original = self.settings.data_dir / "synthetic-original.png"
+        shutil.copyfile(self.source, original)
+        item = self.demo.gallery.create_item(user, "Моя работа", original)
+        with self.database.transaction() as con:
+            con.execute("""INSERT INTO users(id,platform,platform_user_id,created_at)
+                           VALUES('foreign-user','max','foreign-max',?)""", (self.clock().isoformat(),))
+        foreign = self.demo.gallery.create_item("foreign-user", "Чужая работа", original)
+        with self.database.transaction() as con:
+            for index in range(1, 10):
+                con.execute("""INSERT INTO gallery_versions(
+                    id,gallery_item_id,version_number,source_path,prompt,effective_prompt,
+                    provider,model,preview_watermarked_path,original_path,created_at,status,unlock_status)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,'succeeded',?)""",
+                    (f"version-{index}", foreign.id if index == 9 else item.id, index, str(original), "test", "test",
+                     "fake", "fake", str(original), str(original),
+                     (self.clock() + timedelta(minutes=index)).isoformat(), "demo" if index == 8 else "unlocked"))
+        self.callback("video:menu")
+        self.callback("video:kind:general")
+        self.callback("video:doc:consent:" + stamp)
+        self.callback("video:doc:offer:1.5")
+        brief = "Снег за окном. Камера слегка приближается."
+        self.app.handle(self.event("message_created", text=brief))
+        current = self.app.ui.current("u1")
+        self.assertEqual(current.screen, "video_source")
+        buttons = next((row[2] for row in reversed(self.transport.edits) if row[0] == current.message_id), None)
+        if buttons is None:
+            buttons = next(row[2] for row in self.transport.messages if row[4] == current.message_id)
+        self.assertEqual(sum(b.text == "Выбрать из моих работ" for b in buttons), 1)
+        self.assertFalse(any(b.text == "Моя работа" for b in buttons))
+        self.callback("video:works:1")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_works")
+        _, thumb, caption, buttons = self.transport.images[-1]
+        self.assertTrue(thumb.is_file())
+        self.assertIn("Страница 1 из 2", caption)
+        self.assertEqual(sum(b.text.startswith("Фото ") for b in buttons), 6)
+        actions = {parse_versioned_action(b.action)[1] for b in buttons}
+        self.assertTrue({"video:work:version-8", "video:work:version-9"}.isdisjoint(actions))
+        self.callback("video:works:2")
+        self.assertIn("Страница 2 из 2", self.transport.images[-1][2])
+        self.callback("video:work:version-8")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_source")
+        self.callback("video:works:1")
+        self.callback("video:work:version-9")
+        self.assertEqual(self.app.ui.current("u1").screen, "video_source")
+        self.assertEqual(self.app.ui.current("u1").context["brief"], brief)
+        self.callback("video:works:1")
+        with patch("app.video_orders.export_available", return_value=True):
+            selection = self.callback("video:work:version-7")
+            self.assertFalse(self.app.handle(selection))
+        with self.database.read() as con:
+            rows = con.execute("SELECT instruction, price_minor, state FROM video_jobs").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(brief, 19900, "awaiting_payment")])
+        self.assertEqual(self.provider.calls, 0)
+
     def test_video_return_deeplink_only_reads_the_existing_order_for_its_owner(self):
         self.settings = replace(
             self.settings, max_single_screen_ui_enabled=True, max_poll_observe_only=False,
@@ -483,7 +557,7 @@ class MaxApplicationTests(TestCase):
             self.assertIn('name="OutSum" value="199.00"', form.text)
             self.assertIn('name="IsTest" value="1"', form.text)
             self.assertIn('name="SuccessUrl2"', form.text)
-            self.assertEqual(client.get("/payment/success/" + order["token"]).status_code, 200)
+            self.assertEqual(client.get("/payment/success/" + order["token"]).status_code, 303)
             self.assertIsNone(payment.video.claim())
             payment_screen = self.app.ui.current("u1")
             self.app.handle(self.event("bot_started"))
