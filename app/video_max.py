@@ -7,6 +7,7 @@ import logging
 import re
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from PIL import Image
@@ -23,6 +24,7 @@ from app.video_orders import (
 )
 from app.video_profiles import AUDIO_LABELS, DEFAULT_PROFILE, PRICE_MINOR, PROFILE_CHOICES, PROFILES, price_label
 from app.video_provider import GeminiOmni, RemoteGeminiOmni
+from app.work_gallery import GalleryPage, GalleryThumbnail
 
 LOG = logging.getLogger(__name__)
 BACK = Button("← В главное меню", "nav:back:main")
@@ -32,8 +34,13 @@ PAID_REVIEW = ("Оплата получена. Не удалось заверш�
 RETIRED_SCREENS = {"video_subject", "video_agree", "video_profile", "video_audio", "video_voice"}
 DEMO_NAME = {"general": "archive", "archive": "archive", "together": "couple", "card": "new-year",
              "shoot": "photoshoot", "wb": "wildberries", "ozon": "ozon", "ad": "coffee"}
-VIDEO_INTAKE = ("Прикрепите фотографию и напишите, что хотите увидеть в видео. "
-                "Фотографию и описание можно отправить одним сообщением или отдельно.")
+VIDEO_INTAKE = "Прикрепите фото и опишите видео — вместе или по отдельности."
+WORKS_BUTTON = Button("Выбрать из моих работ", "video:works:1")
+WORKS_PAGE_SIZE = 6
+SAMARA = timezone(timedelta(hours=4))
+VIDEO_WORKS_FROM = """FROM gallery_versions v JOIN gallery_items i ON i.id=v.gallery_item_id
+    WHERE i.user_id=? AND i.deleted=0 AND v.status='succeeded'
+    AND v.unlock_status='unlocked' AND v.original_path IS NOT NULL"""
 BRIEF_TOO_LONG = "Сократите описание до 400 символов."
 VIDEO_BRIEF = (
     "🎬 Опишите желаемое видео\n\n"
@@ -127,7 +134,7 @@ class VideoFlow:
             if is_video_action:
                 if event.callback_id:
                     self.app.transport.answer_callback(event.callback_id, "Готово")
-                return self._action(actor, action, dialog, current)
+                return self._action(actor, action, dialog, current, event_key=event.event_key)
             if event.event_type != "message_created" or not current:
                 return False
             text = (event.text or "").strip()
@@ -137,7 +144,7 @@ class VideoFlow:
             if current.screen in RETIRED_SCREENS:
                 self._restart(actor)
                 return True
-            if current.screen in {"video_source", "video_brief"}:
+            if current.screen in {"video_source", "video_brief", "video_works"}:
                 self._receive_inputs(actor, dialog, current.context, event, text)
                 return True
             if current.screen.startswith("video_"):
@@ -153,7 +160,7 @@ class VideoFlow:
             return True
         return False
 
-    def _action(self, actor, action, dialog, current):
+    def _action(self, actor, action, dialog, current, *, event_key):
         current_step = current.screen if current else ""
         context = current.context if current else {}
         if action == "video:menu":
@@ -185,17 +192,27 @@ class VideoFlow:
                 self._unified_source(actor, dialog, context, policy)
             else:
                 self.send(actor, "Редакция согласия изменилась. Откройте видеозаказ заново.", (), "error")
-        elif action.startswith("video:work:") and current_step == "video_source":
+        elif action == "video:works:back" and current_step == "video_works":
+            self._source_step(actor, dialog, context)
+        elif action.startswith("video:works:") and current_step in {"video_source", "video_works"}:
+            page = action.rsplit(":", 1)[-1]
+            if re.fullmatch(r"[1-9][0-9]{0,5}", page):
+                self._works_step(actor, dialog, context, int(page))
+        elif action.startswith("video:work:") and current_step in {"video_source", "video_works"}:
             if context.get("terms") != REAL_TERMS_VERSION or not self._source_step_allowed(actor, context):
                 raise ValueError("Video consent missing or outdated")
             with self.app.database.read() as con:
-                row = con.execute("""SELECT v.original_path FROM gallery_versions v JOIN gallery_items i
-                    ON i.id=v.gallery_item_id WHERE v.id=? AND i.user_id=? AND i.deleted=0
-                    AND v.unlock_status='unlocked'""",
-                    (action.rsplit(":", 1)[-1], dialog.user_id)).fetchone()
-            if not row or not row[0]:
-                raise ValueError("Gallery work unavailable")
-            self._continue_intake(actor, dialog, {**context, "source": self.jobs.save_source(Path(row[0]))})
+                row = con.execute(f"SELECT v.original_path {VIDEO_WORKS_FROM} AND v.id=?",
+                                  (dialog.user_id, action.rsplit(":", 1)[-1])).fetchone()
+            source_key = hashlib.sha256(f"ravuna-video-work:{actor}:{event_key}".encode()).hexdigest()[:32]
+            try:
+                if not row:
+                    raise ValueError("Gallery work unavailable")
+                source = self.jobs.save_source(Path(row[0]), source_key=source_key)
+            except (ValueError, OSError, Image.DecompressionBombError):
+                self._source_step(actor, dialog, context, notice="Это фото недоступно. Выберите другое.")
+                return True
+            self._continue_intake(actor, dialog, {**context, "source": source})
         elif action.startswith("video:renew:") and current_step == "video_order":
             token = action.rsplit(":", 1)[-1]
             row = self.jobs.owned(dialog.user_id, token)
@@ -278,15 +295,54 @@ class VideoFlow:
                       (EXAMPLE,), "source", context)
             return
         with self.app.database.read() as con:
-            choices = con.execute("""SELECT v.id,i.title FROM gallery_versions v JOIN gallery_items i
-                ON i.id=v.gallery_item_id WHERE i.user_id=? AND i.deleted=0
-                AND v.unlock_status='unlocked' AND v.original_path IS NOT NULL
-                ORDER BY v.created_at DESC LIMIT 5""", (dialog.user_id,)).fetchall()
-        buttons = tuple(Button((row["title"] or "Работа")[:45], "video:work:" + row["id"]) for row in choices)
-        upload = VIDEO_INTAKE + "\nИспользуйте фото, на которое у вас есть необходимые права и согласия."
-        if choices:
-            upload += " Можно выбрать работу с открытым оригиналом."
-        self.send(actor, opening + upload, (EXAMPLE, *buttons), "source", context)
+            has_works = con.execute(f"SELECT 1 {VIDEO_WORKS_FROM} LIMIT 1", (dialog.user_id,)).fetchone()
+        upload = ("Прикрепите фото." if context.get("brief") else VIDEO_INTAKE)
+        self.send(actor, opening + upload + "\nИспользуйте фото, на которое у вас есть права и согласия.",
+                  (EXAMPLE, *((WORKS_BUTTON,) if has_works else ())), "source", context)
+
+    def _works_step(self, actor, dialog, context, page):
+        if context.get("terms") != REAL_TERMS_VERSION or not self._source_step_allowed(actor, context):
+            raise ValueError("Video consent missing or outdated")
+        with self.app.database.read() as con:
+            total = con.execute(f"SELECT COUNT(*) {VIDEO_WORKS_FROM}", (dialog.user_id,)).fetchone()[0]
+            if total:
+                pages = (total + WORKS_PAGE_SIZE - 1) // WORKS_PAGE_SIZE
+                page = min(page, pages)
+                rows = con.execute(f"""SELECT v.id,v.preview_watermarked_path,v.created_at {VIDEO_WORKS_FROM}
+                    ORDER BY v.created_at DESC, v.id DESC LIMIT ? OFFSET ?""",
+                    (dialog.user_id, WORKS_PAGE_SIZE, (page - 1) * WORKS_PAGE_SIZE)).fetchall()
+        if not total or not rows:
+            self._source_step(actor, dialog, context, notice="Нет работ с доступным оригиналом.")
+            return
+        title = "Выберите фото с открытым оригиналом."
+        if pages > 1:
+            title += f" Страница {page} из {pages}."
+        buttons = []
+        entries = []
+        gallery = self.app.work_gallery
+        for index, row in enumerate(rows, 1):
+            timestamp = datetime.fromisoformat(row["created_at"]).astimezone(SAMARA).strftime("%d.%m %H:%M")
+            label = f"Фото {index} · {timestamp}"
+            buttons.append(Button(label, "video:work:" + row["id"], (index - 1) // 2))
+            if gallery._preview_is_available(row["preview_watermarked_path"]):
+                entries.append(GalleryThumbnail(row["id"], Path(row["preview_watermarked_path"]),
+                                                label, row["created_at"], "succeeded", row["created_at"]))
+        if page > 1:
+            buttons.append(Button("← Предыдущие", f"video:works:{page - 1}"))
+        if page < pages:
+            buttons.append(Button("Следующие →", f"video:works:{page + 1}"))
+        buttons.append(Button("← К загрузке фото", "video:works:back"))
+        if len(entries) == len(rows):
+            try:
+                current = self.app.ui.current(actor)
+                sheet = gallery.contact_sheet(f"video-works:{dialog.user_id}", GalleryPage(tuple(entries), page, pages, total),
+                                              (current.revision if current else 0) + 1)
+                if self.app._send_image(actor, sheet, title, (*buttons, BACK), screen="video_works",
+                                        context=context, force_new_image_message=True):
+                    return
+            except (OSError, ValueError, MaxTransportError):
+                LOG.info("Video photo picker thumbnails temporarily unavailable")
+        self.send(actor, title, tuple(buttons), "works", context)
 
     def _example(self, actor, context):
         media_root = self.app.settings.data_dir / "video-demo"
@@ -361,7 +417,7 @@ class VideoFlow:
                 self.send(actor, (notice + "\n\n" if notice else "") + VIDEO_BRIEF, (EXAMPLE,), "brief", context)
         else:
             if context.get("brief"):
-                notice = (notice + " " if notice else "") + "Описание сохранено. Прикрепите фотографию."
+                notice = (notice + " " if notice else "") + "Описание сохранено."
             self._source_step(actor, dialog, context, notice=notice)
 
     def _checkout(self, actor, dialog, context, prompt):
@@ -415,7 +471,8 @@ class VideoFlow:
             if active:
                 if row["terms_version"] == REAL_TERMS_VERSION:
                     buttons += (Button("Публичная оферта", OFFER_URL),)
-                self.send(actor, f"{summary}\nРазовая оплата, не подписка. Готовое видео придёт в этот чат.",
+                self.send(actor, f"{summary}\nРазовая оплата, не подписка. Готовое видео придёт в этот чат. "
+                          "Если MAX не откроется после оплаты, закройте окно оплаты или вернитесь в приложение.",
                           buttons, "order", fresh=fresh)
             else:
                 message = "Ссылка недоступна. Если деньги списались, не платите повторно."
