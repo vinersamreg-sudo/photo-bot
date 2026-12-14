@@ -157,6 +157,36 @@ class FakeMaxTransport:
 
 
 class MaxApplicationTests(TestCase):
+    def test_public_video_menu_is_available_to_new_and_returning_nonowners(self):
+        manifest = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {
+            "gemini_video": {"name": "Fixture", "geography": "global"},
+            "gemini_photo": {"name": "Fixture", "geography": "global"},
+        }}).encode()
+        (self.settings.data_dir / "pd-consent-policy.json").write_bytes(manifest)
+        self.settings = replace(
+            self.settings, max_owner_user_ids=("owner",), max_public_access_enabled=True,
+            app_env="production", robokassa_mode="production", robokassa_production_approved=True,
+            max_single_screen_ui_enabled=True, max_poll_observe_only=False,
+            video_enabled=True, video_public_access=True, video_daily_budget_cents=None,
+            pd_consent_policy_sha256=hashlib.sha256(manifest).hexdigest(),
+        )
+        self.app, payment = self.paid_application()
+        self.addCleanup(payment.provider.close)
+        for event_type in ("bot_started", "message_created"):
+            self.app.handle(self.event(event_type, text="/start" if event_type == "message_created" else None))
+            self.assertEqual(self.app.ui.current("u1").screen, "main_menu")
+            current = self.app.ui.current("u1")
+            buttons = next((row[2] for row in reversed(self.transport.edits) if row[0] == current.message_id), None)
+            if buttons is None:
+                buttons = next(row[2] for row in self.transport.messages if row[4] == current.message_id)
+            self.assertIn("video:menu", [parse_versioned_action(b.action)[1] for b in buttons])
+            self.callback("video:menu")
+            self.callback("video:kind:general")
+            self.assertEqual(self.app.ui.current("u1").screen, "video_pd")
+        self.assertEqual(self.provider.calls, 0)
+        with self.database.read() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM video_jobs").fetchone()[0], 0)
+
     def test_one_consent_for_photo_and_video_preserves_order_rights_and_withdrawal(self):
         self.settings.data_dir.mkdir(parents=True, exist_ok=True)
         consent = json.dumps({"revision": "fixture-pd", "document_sha256": "a" * 64, "scopes": {

@@ -68,6 +68,26 @@ class VideoGatewayTests(unittest.TestCase):
         gateway = VideoGateway("synthetic.auth", client_factory=self.client(httpx.Response(429, text="hidden")))
         self.assertEqual(gateway.metadata(), (429, b"{}"))
 
+    def test_billing_and_quota_rejections_stay_distinct_without_paid_replay(self):
+        source = self.root / "source.jpg"
+        source.write_bytes(JPEG)
+        for status in (402, 429):
+            with self.subTest(status=status):
+                operation = f"{status:032x}"
+                gate = VideoGateway("synthetic.auth", state=self.state,
+                                    client_factory=self.client(httpx.Response(status, text="hidden")))
+                code, body = gate.generate(operation, payload())
+                self.assertEqual((code, body), (status, b"{}"))
+                self.assertEqual(gate.generate(operation, payload())[0], 409)
+                with self.client(httpx.Response(code, content=body))() as client:
+                    adapter = RemoteGeminiOmni.__new__(RemoteGeminiOmni)
+                    adapter._client = client
+                    with patch.object(adapter, "_target", return_value=("https://gateway.invalid", {}, True, 10)):
+                        with self.assertRaises(VideoProviderError) as error:
+                            adapter.generate(source, "synthetic", operation_id=operation)
+                    self.assertEqual(str(error.exception), f"http_{status}")
+                    self.assertFalse(error.exception.unknown)
+
     def test_paid_upstream_400_is_traced_safely_and_cannot_replay_after_restart(self):
         private = "private-user-description"
         response = httpx.Response(400, headers={"x-request-id": "fixture-request-123"}, json={

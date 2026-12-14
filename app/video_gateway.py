@@ -27,7 +27,7 @@ MAX_RESPONSE = 48 * 1024 * 1024
 MAX_METADATA = 64 * 1024
 MAX_ERROR = 16 * 1024
 PROVIDER_TIMEOUT = 300.0
-REJECTIONS = {400, 401, 403, 404, 429}
+REJECTIONS = {400, 401, 402, 403, 404, 429}
 # Closed wire vocabulary including the original generic response.
 BLOCKED_REPLIES = {code: ('{"code":"' + code + '"}').encode("ascii") for code in VIDEO_BLOCKS}
 BLOCKED_CODES = {wire: code for code, wire in BLOCKED_REPLIES.items()}
