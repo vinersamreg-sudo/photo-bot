@@ -571,6 +571,16 @@ clean up using ephemeral evidence first and leave legacy receipts absent.
 
 ## Content Studio publishing
 
+The scheduled MAX publisher runs only on VDSina under the separate
+`ravuna-content-publisher.timer`. It connects directly to the MAX API and media
+hosts without HTTP proxies and reads attribution from the local production
+SQLite via the existing read-only connection. Its own queue, approvals, assets
+and analytics snapshots remain separate in `/opt/ravuna-content/data`.
+On relocation, disable the old timer and publishing flags before taking the
+final snapshot. Retain the old data, start only one timer, and verify the next
+scheduled post by its persisted MAX external ID before dismantling old routes.
+An overdue or ambiguous slot requires reconciliation; never replay it blindly.
+
 Content Studio remains globally fail-closed until
 `CONTENT_STUDIO_PUBLISHING_ENABLED=true`. MAX, Telegram and VK each also require
 their own publishing flag, dedicated credential and destination ID. A platform

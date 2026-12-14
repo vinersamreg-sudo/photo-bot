@@ -209,7 +209,7 @@ class DeployPolicyTests(TestCase):
         self.assertIn("/opt/photo-bot", self.workflow)
         self.assertNotIn("REG_RU_", self.workflow)
         self.assertNotIn("trip-day", self.workflow.lower())
-        self.assertIn("secrets.HETZNER_HOST", self.workflow)
+        self.assertIn("secrets.VDSINA_HOST", self.workflow)
         self.assertIn('cd "$ROOT"', self.workflow)
         self.assertNotIn('pip install', self.workflow)
         self.assertIn('cmp -s /opt/photo-bot/requirements.txt requirements.txt', self.workflow)
@@ -218,6 +218,16 @@ class DeployPolicyTests(TestCase):
         self.assertIn('"$ROOT"/scripts/healthcheck.sh', self.workflow)
         self.assertIn("sudo -n systemctl", self.workflow)
         self.assertNotIn("sudo", SERVICE.read_text(encoding="utf-8"))
+
+    def test_main_and_site_deploy_require_pinned_vdsina_identity(self) -> None:
+        for workflow in (self.workflow, self.site_deploy_workflow):
+            self.assertIn("secrets.VDSINA_HOST", workflow)
+            self.assertIn("secrets.VDSINA_SSH_KNOWN_HOSTS", workflow)
+            self.assertIn("StrictHostKeyChecking yes", workflow)
+            self.assertIn("github.ref == 'refs/heads/main'", workflow)
+            self.assertIn("systemctl is-enabled --quiet ravuna-ru-recovery.timer", workflow)
+            self.assertNotIn("secrets.HETZNER_", workflow)
+            self.assertNotIn("ssh-keyscan", workflow)
 
     def test_main_bot_production_preflight_is_explicit_and_git_independent(
         self,

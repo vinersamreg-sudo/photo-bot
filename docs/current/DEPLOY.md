@@ -12,6 +12,16 @@ successful `Canonical release gate` check for that exact SHA. The validation job
 has no production environment or secrets. Only the gated deployment job may use
 the `production` environment and SSH.
 
+The bot and site deployment jobs target **VDSina only**. They require a pinned
+`VDSINA_SSH_KNOWN_HOSTS` entry and the `VDSINA_HOST`, `VDSINA_USER`,
+`VDSINA_SSH_PORT` and `VDSINA_SSH_PRIVATE_KEY` environment secrets. Before
+writing, they require the active bot and the VDSina recovery timer. They do
+not fall back to Hetzner, scan host keys at runtime, or enroll operator keys.
+Until dedicated deployment access is provisioned, use the existing
+authenticated operator route and the canonical CI/rollback gates. A GitHub
+runner must not get a workstation or root operator key. Avito remains on
+Hetzner and its separate workflow is unchanged.
+
 Site testing remains in `.github/workflows/site.yml`; it is also CI-only on pull
 requests and pushes. Site production deployment is separately manual in
 `.github/workflows/site-deploy.yml` with the same exact-SHA ancestry and CI gate.
@@ -64,10 +74,26 @@ release; do not blindly restore SQLite or erase valid orders/credits received
 after the snapshot. A backend rollback requires explicit authorization and
 schema compatibility. If publication fails, do not claim the terms are live.
 
-Content Studio is a separate runtime and release procedure using
+Content Studio is a separate VDSina runtime and release procedure using
 `ops/deploy_ravuna_content_studio.sh`, `/opt/ravuna-content/current/REVISION` and
 `ravuna-content-publisher.timer`. Main-bot deployment must not deploy, restart or
 rewrite Content Studio.
+
+## Standby HTTPS on Hetzner
+
+Public DNS for `ravuna.ru` and `pixoraai.ru` stays on VDSina. Hetzner retains
+its own TLS lineages for the standby virtual hosts and private payment relay.
+For each port-80 VDSina vhost, accept only ACME token paths under
+`/.well-known/acme-challenge/`, resolve the local webroot first with
+`try_files $uri @ravuna_standby_acme;`, and include
+`ops/ru/ravuna-acme-hetzner-fallback.conf` at server scope. The named location
+forwards only a missing HTTP-01 challenge to the existing WireGuard peer.
+Do not move cert private keys, change DNS, or forward any payment paths in
+this location. Verify `nginx -t`, both site hosts and Certbot's per-lineage
+`renew --dry-run` before renewal. Reload Hetzner nginx after successful
+renewal and verify the presented expiry with SNI. Install
+`ops/ru/ravuna-acme-standby-reload.sh` as a root-owned executable under Hetzner's
+Certbot `renewal-hooks/deploy` directory if an equivalent hook is absent.
 
 The Avito first responder is deployed separately by the manual-only
 `.github/workflows/deploy-avito.yml`. It requires canonical-main ancestry and a
