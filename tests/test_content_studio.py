@@ -877,7 +877,8 @@ class ContentStudioTests(unittest.TestCase):
         deploy = (project_root / "ops" / "deploy_ravuna_content_studio.sh").read_text(
             encoding="utf-8"
         )
-        self.assertIn("content auto-run --apply", service)
+        self.assertIn("app.content_studio.vdsina_publisher --apply", service)
+        self.assertIn("flock -n /opt/ravuna-content/data/publisher.lock", service)
         self.assertIn("WorkingDirectory=/opt/ravuna-content/current", service)
         self.assertIn("ReadWritePaths=/opt/ravuna-content/data", service)
         self.assertIn("ReadOnlyPaths=/opt/photo-bot/data", service)
@@ -891,6 +892,19 @@ class ContentStudioTests(unittest.TestCase):
         self.assertNotIn("systemctl restart photo-bot", deploy)
         self.assertNotIn("/opt/photo-bot/.env", deploy)
         self.assertIn('readlink -e "$ROOT/current"', deploy)
+
+    def test_vdsina_publisher_rejects_stale_or_multiple_due_slots(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from app.content_studio.vdsina_publisher import require_current_slot
+
+        zone = timezone(timedelta(hours=4))
+        now = datetime(2026, 12, 14, 21, 5, tzinfo=timezone.utc)
+        current = "2026-12-14T21:00:00+00:00"
+        require_current_slot([], now, zone)
+        require_current_slot([current], now, zone)
+        for due in ([current, current], ["2026-12-14T19:00:00+00:00"]):
+            with self.assertRaises(RuntimeError):
+                require_current_slot(due, now, zone)
 
     @unittest.skipUnless(
         os.name == "posix" and shutil.which("sudo") and shutil.which("runuser"),

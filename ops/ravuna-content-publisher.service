@@ -12,7 +12,7 @@ Group=photoapp
 WorkingDirectory=/opt/ravuna-content/current
 EnvironmentFile=/opt/ravuna-content/.env
 Environment=PYTHONDONTWRITEBYTECODE=1
-ExecStart=/opt/ravuna-content/venv/bin/python -m app.content_studio.cli content auto-run --apply
+ExecStart=/usr/bin/flock -n /opt/ravuna-content/data/publisher.lock /opt/ravuna-content/venv/bin/python -B -m app.content_studio.vdsina_publisher --apply
 TimeoutStartSec=20min
 Nice=10
 CPUWeight=10

@@ -62,6 +62,7 @@ jobs:
 
   deploy:
     needs: validate
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: production
     env:
@@ -75,20 +76,33 @@ jobs:
         run: printf '%s\n' "$TARGET_SHA" > site/public/version.txt
       - name: Configure SSH
         env:
-          SSH_PRIVATE_KEY: ${{ secrets.HETZNER_SSH_PRIVATE_KEY }}
-          SSH_HOST: ${{ secrets.HETZNER_HOST }}
-          SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          SSH_PRIVATE_KEY: ${{ secrets.VDSINA_SSH_PRIVATE_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.VDSINA_SSH_KNOWN_HOSTS }}
+          SSH_HOST: ${{ secrets.VDSINA_HOST }}
+          SSH_PORT: ${{ secrets.VDSINA_SSH_PORT }}
         run: |
           test -n "$SSH_PRIVATE_KEY" && test -n "$SSH_HOST" && test -n "$SSH_PORT"
           install -m 700 -d ~/.ssh
           printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
-          ssh-keyscan -p "$SSH_PORT" -H "$SSH_HOST" >> ~/.ssh/known_hosts
+          test -n "$SSH_KNOWN_HOSTS"
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+          printf 'Host *\n  StrictHostKeyChecking yes\n  IdentitiesOnly yes\n  BatchMode yes\n' > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+      - name: Confirm the VDSina production role before the first write
+        env:
+          SSH_HOST: ${{ secrets.VDSINA_HOST }}
+          SSH_USER: ${{ secrets.VDSINA_USER }}
+          SSH_PORT: ${{ secrets.VDSINA_SSH_PORT }}
+        run: |
+          test -n "$SSH_USER"
+          ssh -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" 'systemctl is-active --quiet photo-bot.service && systemctl is-enabled --quiet ravuna-ru-recovery.timer'
       - name: Deploy Ravuna-branded legacy ResultURL surface
         env:
-          SSH_HOST: ${{ secrets.HETZNER_HOST }}
-          SSH_USER: ${{ secrets.HETZNER_USER }}
-          SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          SSH_HOST: ${{ secrets.VDSINA_HOST }}
+          SSH_USER: ${{ secrets.VDSINA_USER }}
+          SSH_PORT: ${{ secrets.VDSINA_SSH_PORT }}
         run: |
           RELEASE="/opt/pixora-site/releases/$TARGET_SHA"
           STAGING="/opt/pixora-site/releases/.${TARGET_SHA}.staging"
@@ -124,9 +138,9 @@ jobs:
             fi"
       - name: Deploy Ravuna immutable release
         env:
-          SSH_HOST: ${{ secrets.HETZNER_HOST }}
-          SSH_USER: ${{ secrets.HETZNER_USER }}
-          SSH_PORT: ${{ secrets.HETZNER_SSH_PORT }}
+          SSH_HOST: ${{ secrets.VDSINA_HOST }}
+          SSH_USER: ${{ secrets.VDSINA_USER }}
+          SSH_PORT: ${{ secrets.VDSINA_SSH_PORT }}
         run: |
           RELEASE="/opt/ravuna-site/releases/$TARGET_SHA"
           STAGING="/opt/ravuna-site/releases/.${TARGET_SHA}.staging"
