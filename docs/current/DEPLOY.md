@@ -22,6 +22,17 @@ authenticated operator route and the canonical CI/rollback gates. A GitHub
 runner must not get a workstation or root operator key. Avito remains on
 Hetzner and its separate workflow is unchanged.
 
+The recommended GitHub handoff is `release-intake.yml`, restricted to
+`main` and the separate `ravuna-release-intake` environment. The Hetzner
+jump identity may forward only the VDSina SSH port; the separate VDSina
+identity may only probe or stage a bounded opaque package in its inbox.
+There is no shell, sudo, SFTP or direct access to runtime data. Existing
+pending packages are never overwritten by the CI identity. Declaring a
+package received does not deploy it: an operator independently verifies
+the exact SHA, CI and package checksum and applies the normal rollout gates.
+Do not grant the intake identity write access to the application tree or
+read access to application state and credentials.
+
 Site testing remains in `.github/workflows/site.yml`; it is also CI-only on pull
 requests and pushes. Site production deployment is separately manual in
 `.github/workflows/site-deploy.yml` with the same exact-SHA ancestry and CI gate.

@@ -1,0 +1,116 @@
+name: Ravuna release intake (no production activation)
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Check restricted SSH or hand off a release for operator promotion
+        type: choice
+        options: [probe, stage]
+        required: true
+      role:
+        description: Release component (ignored for probe)
+        type: choice
+        options: [bot, site]
+        required: true
+      target_sha:
+        description: Exact SHA from main with successful CI (required for stage)
+        type: string
+        required: false
+
+permissions:
+  contents: read
+  checks: read
+
+concurrency:
+  group: ravuna-release-intake
+  cancel-in-progress: false
+
+jobs:
+  handoff:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: ravuna-release-intake
+    timeout-minutes: 12
+    env:
+      OPERATION: ${{ inputs.operation }}
+      ROLE: ${{ inputs.role }}
+      TARGET_SHA: ${{ inputs.target_sha }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+        if: inputs.operation == 'stage'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate exact release and prepare committed bytes
+        if: inputs.operation == 'stage'
+        run: |
+          set -euo pipefail
+          git fetch origin main
+          python scripts/validate_deploy_target.py --target-sha "$TARGET_SHA" --canonical-ref origin/main
+          gh api "repos/$GITHUB_REPOSITORY/commits/$TARGET_SHA/check-runs?per_page=100" --jq \
+            '.check_runs[] | select(.name == "Canonical release gate" and .conclusion == "success") | .head_sha' \
+            | grep -Fx "$TARGET_SHA"
+          case "$ROLE" in
+            bot)
+              python scripts/build_deploy_artifact.py --revision "$TARGET_SHA" \
+                --archive "$RUNNER_TEMP/release.tar.gz" --manifest "$RUNNER_TEMP/receipt.json"
+              ;;
+            site)
+              git archive --format=tar.gz --output="$RUNNER_TEMP/release.tar.gz" "$TARGET_SHA" site/public
+              ;;
+            *) exit 2 ;;
+          esac
+      - name: Pin both SSH host keys and use separate intake credentials
+        env:
+          JUMP_HOST: ${{ secrets.INTAKE_JUMP_HOST }}
+          TARGET_HOST: ${{ secrets.INTAKE_TARGET_HOST }}
+          JUMP_KEY: ${{ secrets.INTAKE_JUMP_KEY }}
+          TARGET_KEY: ${{ secrets.INTAKE_TARGET_KEY }}
+          PINNED_HOSTS: ${{ secrets.INTAKE_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          for name in JUMP_HOST TARGET_HOST; do
+            [[ "${!name}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          done
+          test -n "$PINNED_HOSTS" && test -n "$JUMP_KEY" && test -n "$TARGET_KEY"
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$JUMP_KEY" > ~/.ssh/ravuna-jump
+          printf '%s\n' "$TARGET_KEY" > ~/.ssh/ravuna-intake
+          printf '%s\n' "$PINNED_HOSTS" > ~/.ssh/known_hosts
+          cat > ~/.ssh/config <<EOF
+          Host *
+            StrictHostKeyChecking yes
+            BatchMode yes
+            IdentitiesOnly yes
+            ConnectTimeout 10
+          Host ravuna-intake-jump
+            HostName $JUMP_HOST
+            User ravuna-ci-jump
+            HostKeyAlias ravuna-intake-jump
+            IdentityFile ~/.ssh/ravuna-jump
+          Host ravuna-release-inbox
+            HostName $TARGET_HOST
+            User ravuna-ci-stage
+            HostKeyAlias ravuna-release-inbox
+            ProxyJump ravuna-intake-jump
+            IdentityFile ~/.ssh/ravuna-intake
+          EOF
+      - name: Verify the restricted command without deploying
+        run: |
+          set -euo pipefail
+          ssh -T ravuna-release-inbox probe
+          if ssh -T ravuna-release-inbox id; then
+            echo 'Unexpected unrestricted SSH access' >&2
+            exit 1
+          fi
+      - name: Hand off verified bytes, do not activate them
+        if: inputs.operation == 'stage'
+        run: |
+          set -euo pipefail
+          bundle="$RUNNER_TEMP/release.tar.gz"
+          digest="$(sha256sum "$bundle" | cut -d ' ' -f 1)"
+          bytes="$(stat -c '%s' "$bundle")"
+          ssh -T ravuna-release-inbox "stage $ROLE $TARGET_SHA $digest $bytes" < "$bundle"
