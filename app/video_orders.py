@@ -312,10 +312,15 @@ class VideoOrders:
             (now.date().isoformat(), now.isoformat())).fetchone()[0]
         return used
 
+    @property
+    def _daily_budget_micros(self) -> int | None:
+        cents = self.settings.video_daily_budget_cents
+        return None if cents is None else cents * 10_000
+
     def _require_capacity(self, con, now, profile):
-        used = self._committed(con, now)
+        limit = self._daily_budget_micros
         if (not self.settings.video_enabled or not self.settings.video_provider_enabled or not self.can_export(profile)
-                or used + PROFILES[profile].reserve_micros > self.settings.video_daily_budget_cents * 10_000):
+                or (limit is not None and self._committed(con, now) + PROFILES[profile].reserve_micros > limit)):
             raise VideoCheckoutUnavailable("Video budget unavailable")
 
     def renew(self, user_id, token):
@@ -354,14 +359,15 @@ class VideoOrders:
 
     def form(self, row, origin):
         now = self.clock()
+        limit = self._daily_budget_micros
         with self.db.read() as con:
             row = con.execute(f"SELECT j.* FROM video_jobs j WHERE j.token=? AND {self._scope}", (row["token"],)).fetchone()
-            used = self._committed(con, now)
+            over_budget = limit is not None and self._committed(con, now) > limit
             valid = row and self.sales_allowed(self._buyer(con, row["user_id"])) and self.transfer_allowed(row, connection=con)
         if (not valid or row["price_minor"] != PRICE_MINOR or row["cancelled_at"]
                 or row["state"] != "awaiting_payment" or row["source_purged_at"]
                 or not row["reserved_micros"] or row["expires_at"] <= now.isoformat()
-                or used > self.settings.video_daily_budget_cents * 10_000
+                or over_budget
                 or not (self.settings.video_enabled and self.settings.video_provider_enabled
                         and self.can_export(row["profile"]))
                 or row["merchant_hash"] != hashlib.sha256(self.provider.merchant_login.encode()).hexdigest()):
@@ -374,8 +380,9 @@ class VideoOrders:
         ))
 
     def can_export(self, profile):
+        limit = self._daily_budget_micros
         return bool(self.provider_configured()
-                    and self.settings.video_daily_budget_cents * 10_000 >= PROFILES[profile].reserve_micros
+                    and (limit is None or limit >= PROFILES[profile].reserve_micros)
                     and export_available())
 
     def _real_photo_allowed(self, connection, user_id, proof):
@@ -469,14 +476,11 @@ class VideoOrders:
 
     def claim(self):
         day = self.clock().date().isoformat()
-        limit = self.settings.video_daily_budget_cents * 10_000
-        if not (self.settings.video_provider_enabled and limit and self.provider_configured()
+        limit = self._daily_budget_micros
+        if not (self.settings.video_provider_enabled and limit != 0 and self.provider_configured()
                 and (self.production or self.settings.video_enabled)):
             return None
         with self.db.transaction() as con:
-            # Unknown or unmetered operations retain their reservation.
-            spent = con.execute(f"""SELECT COALESCE(SUM(MAX(reserved_micros,COALESCE(cost_micros,0))),0)
-                  FROM video_jobs j WHERE {self._scope} AND start_day=?""", (day,)).fetchone()[0]
             unresolved = con.execute(f"""SELECT 1 FROM video_jobs j WHERE {self._scope}
                                            AND state='running' LIMIT 1""").fetchone()
             if unresolved:
@@ -491,8 +495,12 @@ class VideoOrders:
                     self._alert(con, job["paid_invoice_id"], code, self.clock().isoformat())
                     return None
                 reserve = PROFILES[job["profile"]].reserve_micros
-                if spent + reserve > limit:
-                    return None
+                if limit is not None:
+                    # Unknown or unmetered operations retain their reservation.
+                    spent = con.execute(f"""SELECT COALESCE(SUM(MAX(reserved_micros,COALESCE(cost_micros,0))),0)
+                          FROM video_jobs j WHERE {self._scope} AND start_day=?""", (day,)).fetchone()[0]
+                    if spent + reserve > limit:
+                        return None
                 wait_ms = max(0, round((self.clock() - datetime.fromisoformat(job["paid_at"])).total_seconds() * 1000))
                 con.execute("""UPDATE video_jobs SET state='running',start_day=?,reserved_micros=?,queue_ms=?
                                WHERE id=?""", (day, reserve, wait_ms, job["id"]))

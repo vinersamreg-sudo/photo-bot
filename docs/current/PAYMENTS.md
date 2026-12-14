@@ -56,7 +56,15 @@ rechecks before payment and egress, and blocks further processing after
 withdrawal. Later reacceptance does not revive a previously bound order.
 Use exact input SHA-256 only to detect changes after checkout.
 
-Checkout reserves $0.60/$0.80 for 6s/8s before exposing its 30-minute link.
+Checkout records a spend reserve of $0.60/$0.80 for 6s/8s before exposing its
+30-minute link. `RAVUNA_VIDEO_DAILY_BUDGET_CENTS=unlimited` disables the local
+daily check at checkout and submission, not per-order reserves or metering.
+Positive values cap spend in USD cents; unset or zero still blocks capacity.
+The provider switch and the Google billing account and quota limits remain
+independent. Verify available funds and spend notifications in Google Billing;
+model metadata does not verify the balance. Explicit upstream 402 (billing)
+and 429 (rate limit/quota) remain distinct failure codes for operator alerts
+and full-refund review of unfulfilled paid orders, with no paid retry.
 Expired links may be renewed without losing the callback mapping. Cancellation
 closes an unpaid order; a signed late payment against it is recorded for
 refund review without generating. A renewed and original invoice can both

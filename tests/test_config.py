@@ -5,6 +5,17 @@ from app.config import PROJECT_ROOT, load_settings
 
 
 class SettingsTests(TestCase):
+    def test_video_daily_budget_has_explicit_unlimited_mode(self) -> None:
+        for raw, expected in ((None, 0), ("", 0), ("0", 0), ("500", 500), ("unlimited", None)):
+            with self.subTest(raw=raw):
+                settings = load_settings(environ={"APP_ENV": "test", **(
+                    {} if raw is None else {"RAVUNA_VIDEO_DAILY_BUDGET_CENTS": raw})})
+                self.assertEqual(settings.video_daily_budget_cents, expected)
+                self.assertFalse(settings.video_provider_enabled)
+                self.assertFalse(settings.video_public_access)
+        with self.assertRaises(ValueError):
+            load_settings(environ={"APP_ENV": "test", "RAVUNA_VIDEO_DAILY_BUDGET_CENTS": "unlimted"})
+
     def test_loads_configuration_from_mapping(self) -> None:
         settings = load_settings(
             environ={

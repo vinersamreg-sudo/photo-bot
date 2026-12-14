@@ -97,7 +97,7 @@ class GeminiOmni:
                         reason = None  # An unreadable error is not proof of a content block.
                     if reason in BLOCKED_CODES:
                         raise VideoProviderError(BLOCKED_CODES[reason], unknown=False)
-                if status in {400, 401, 403, 404, 429}:
+                if status in {400, 401, 402, 403, 404, 429}:
                     raise VideoProviderError(f"http_{status}", unknown=False)
                 if status != 200:
                     raise VideoProviderError(f"http_{status}", unknown=True)

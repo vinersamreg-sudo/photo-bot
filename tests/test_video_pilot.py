@@ -562,6 +562,46 @@ class VideoPilotTests(unittest.TestCase):
         with self.assertRaises(VideoCheckoutUnavailable):
             self.jobs.renew("u", orders[0]["token"])
 
+    def test_public_uncapped_orders_survive_concurrent_callbacks_and_restart(self):
+        live = replace(self.live_settings(), video_allowed_user_ids=(), video_public_access=True,
+                       video_daily_budget_cents=None)
+        with self.db.transaction() as con:
+            actors = [(f"u{i}", f"customer-{i}") for i in range(2)]
+            con.executemany("INSERT INTO users(id,platform,platform_user_id,created_at) VALUES(?,'max',?,'now')",
+                            actors)
+        proofs = {user: self.proof(live, actor) for user, actor in actors}
+        self.jobs = self.live_service(live).video
+        self.assertTrue(all(self.jobs.sales_allowed(actor) for _, actor in actors))
+        def place(i):
+            user, _ = actors[i % len(actors)]
+            key = self.jobs.save_source(self.source)
+            row = self.jobs.create(user, "archive", "Synthetic fixture", key, agreed_at=self.now.isoformat(),
+                                   transfer_consent=proofs[user])
+            self.assertEqual(dict(self.jobs.form(row, "https://ravuna.ru").fields)["OutSum"], "199.00")
+            return row
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            rows = list(pool.map(place, range(12)))
+            accepted = list(pool.map(lambda row: self.jobs.accept(self.signed(row)), rows * 2))
+        self.assertEqual(accepted, [(200, f"OK{row['invoice_id']}") for row in rows] * 2)
+        self.jobs = self.live_service(live).video
+        self.jobs.recover()
+        provider, exporter = self.fake_generation()
+        delivered = Mock(return_value="fixture-delivery")
+        for _ in range(13):
+            self.jobs.generate_one(provider, exporter=exporter)
+            self.jobs.deliver_one(delivered)
+        self.assertEqual({call.kwargs["operation_id"] for call in provider.generate.call_args_list},
+                         {row["id"] for row in rows})
+        self.assertEqual(provider.generate.call_count, 12)
+        self.assertEqual(delivered.call_count, 12)
+        self.assertEqual({call.args[0] for call in delivered.call_args_list}, {actor for _, actor in actors})
+        stats = AdminJournal(self.settings.database_path, self.base).video_summary()
+        self.assertEqual((stats["orders"], stats["gross"], stats["refunds"], stats["metered"]),
+                         ({"delivered": 12}, 12 * 19900, 0, 5040000))
+        with self.db.read() as con:
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM payment_orders").fetchone()[0], 0)
+            self.assertEqual(con.execute("SELECT COUNT(*) FROM continuation_pack_grants").fetchone()[0], 0)
+
     def test_renew_late_duplicate_and_admin_totals(self):
         old = self.order()
         self.now += timedelta(minutes=31)
