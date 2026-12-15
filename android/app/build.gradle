@@ -1,0 +1,19 @@
+plugins {
+    id 'com.android.application' version '8.8.2'
+}
+
+android {
+    namespace 'ru.ravuna.studio'
+    compileSdk 35
+    defaultConfig {
+        applicationId 'ru.ravuna.studio'
+        minSdk 29
+        targetSdk 35
+        versionCode 3
+        versionName '0.2.0'
+    }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

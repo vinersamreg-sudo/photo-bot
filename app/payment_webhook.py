@@ -69,6 +69,10 @@ class PaymentWebhookServer:
                 self.send_header("Content-Length", "0")
                 self.end_headers()
 
+            def _android_return(self):
+                self._page(200, "Вернитесь в приложение Ravuna",
+                           "Закройте браузер и проверьте статус в приложении. Если деньги списались, не платите повторно.")
+
             def _page(
                 self,
                 status: int,
@@ -178,6 +182,17 @@ class PaymentWebhookServer:
                 video = owner.video
                 video_order = video.checkout_job(token) if video and len(token) == 32 else None
                 if video_order:
+                    if owner.service.android_order(video_order["user_id"]):
+                        if kind == "checkout":
+                            try:
+                                if video_order["token"] != token:
+                                    raise ValueError("Superseded checkout")
+                                self._payment_form(token, video_order=video_order)
+                            except ValueError:
+                                self._android_return()
+                        else:
+                            self._android_return()
+                        return True
                     chat = owner.service.bot_link()
                     state = video_order["state"]
                     paid = bool(video_order["paid_at"])
@@ -226,6 +241,15 @@ class PaymentWebhookServer:
                     return True
                 try:
                     order = owner.service.order_by_public_token(token)
+                    if owner.service.android_order(order.user_id):
+                        if kind == "checkout":
+                            try:
+                                self._payment_form(token)
+                            except (PaymentError, PaymentUnavailable):
+                                self._android_return()
+                        else:
+                            self._android_return()
+                        return True
                     if kind == "checkout":
                         self._payment_form(token)
                         return True

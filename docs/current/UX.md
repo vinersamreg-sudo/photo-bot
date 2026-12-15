@@ -1,5 +1,14 @@
 # UX
 
+## Android (local build)
+
+The Android studio uses login and password without a MAX account. The two
+versioned choices precede uploads. The user selects a picture and writes one
+brief, then submits a photo edit or opens a video checkout. The browser never
+grants access. Return to «Мои работы» to see the signed payment outcome,
+download the result, manage photo packages or withdraw consent. Offline edits
+do not require an account or an upload.
+
 ## Product flow
 
 The primary MAX flow is intentionally compact:

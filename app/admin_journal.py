@@ -107,6 +107,21 @@ class AdminJournal:
         self.database = ReadOnlyDatabase(database_path)
         self.private_users_root = private_users_root
 
+    def android_counts(self):
+        test = self.database.path.parent / "android-closed/data/photo_bot.sqlite3"
+        if not test.is_file() or test.is_symlink():
+            return ""
+        try:
+            with ReadOnlyDatabase(test).read() as con:
+                counts = con.execute("""SELECT
+                    (SELECT COUNT(*) FROM users WHERE platform='android'),
+                    (SELECT COUNT(*) FROM generation_attempts WHERE status='succeeded'),
+                    (SELECT COUNT(*) FROM video_jobs WHERE environment='sandbox'),
+                    (SELECT COUNT(*) FROM payment_orders WHERE status IN ('paid','delivered','delivery_pending'))""").fetchone()
+            return "Android · тест, вне выручки: аккаунты %d · фото %d · видео %d · пакеты %d" % tuple(counts)
+        except (OSError, sqlite3.Error):
+            return ""
+
     @staticmethod
     def _query() -> str:
         return """
@@ -318,7 +333,7 @@ def _badge(status: str) -> str:
     return f"<span class='badge {css}'>{html.escape(status)}</span>"
 
 
-def render_index(attempts: list[dict[str, Any]], *, video=False) -> bytes:
+def render_index(attempts: list[dict[str, Any]], *, video=False, android="") -> bytes:
     cards: list[str] = []
     for attempt in attempts:
         media: list[str] = []
@@ -347,7 +362,8 @@ def render_index(attempts: list[dict[str, Any]], *, video=False) -> bytes:
         "Журнал обработок",
         "<main class='shell'><header class='top'><div><div class='eyebrow'>Ravuna · private admin</div>"
         "<h1>Журнал обработок</h1><div class='muted'>Последние запросы, новые сверху · время Самары</div>"
-        + ("<a href='/video'>Видеозаказы</a>" if video else "") + "</div>"
+        + ("<a href='/video'>Видеозаказы</a>" if video else "")
+        + (f"<div>{html.escape(android)}</div>" if android else "") + "</div>"
         f"<div class='count'>{len(attempts)} из 100</div></header><section class='grid'>{content}</section></main>",
     )
 
@@ -466,7 +482,7 @@ class AdminJournalServer:
                     self._bytes(
                         HTTPStatus.OK,
                         "text/html; charset=utf-8",
-                        render_index(journal.latest(100), video=journal.has_video()),
+                        render_index(journal.latest(100), video=journal.has_video(), android=journal.android_counts()),
                     )
                     return
                 if route == "/video":

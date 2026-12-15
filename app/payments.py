@@ -568,6 +568,12 @@ class PaymentService:
     def short_payment_url(self, order: PaymentOrder) -> str:
         return f"{self._public_origin()}/p/{order.public_token}"
 
+    def android_order(self, user_id: str) -> bool:
+        with self.database.read() as connection:
+            return bool(connection.execute(
+                "SELECT 1 FROM users WHERE id=? AND platform='android'", (user_id,)
+            ).fetchone())
+
     def bot_link(self, payload: str = "") -> str | None:
         """Only explicit recovery actions carry a MAX start payload."""
         bot = urlsplit(self.settings.max_bot_url)

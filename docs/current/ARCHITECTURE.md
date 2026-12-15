@@ -56,6 +56,19 @@ and are never resent blindly.
 
 ## Module boundaries
 
+- `android_api.py` (local implementation, not a deployment record) serves
+  `/api/android/v1/` on loopback behind the TLS proxy. Android has a separate
+  account namespace, not MAX IDs. The existing private gallery, consent version,
+  photo grant ledger, signed ResultURL and video budget are shared. Each worker
+  claims and recovers only its own channel. Android acknowledges MP4 after saving.
+  The only service entrypoint is `android_closed.py` with one hashed invitation,
+  isolated test data in `data/android-closed`, local AI fixtures and a signed
+  sandbox callback simulator. No real merchant or gateway credentials are loaded.
+  The two Android nginx snippets belong in the http and ravuna.ru TLS contexts.
+  The operator can verify the optional one-use pairing proof with
+  `scripts/confirm_android_link.py`. It reads MAX feedback read-only and records
+  only the association in the test store; no grants, history or media are copied.
+
 - `config.py`: immutable environment-derived settings.
 - `database.py`: schema, migrations and transaction helpers.
 - `storage.py`: scoped private paths, validation and safe deletion.
