@@ -207,21 +207,25 @@ class VideoOrders:
                                    WHERE j.user_id=? AND {self._scope} ORDER BY j.created_at DESC LIMIT 5""",
                                (user_id,)).fetchall()
 
-    def live_access(self):
+    def live_access(self, *, android=False):
         s = self.settings
         return bool(self.production and s.video_enabled and video_consent(s)
                     and (s.video_public_access or s.video_allowed_user_ids)
                     and s.payments_enabled and s.payment_webhook_enabled and s.payment_webhook_listener_enabled
-                    and s.max_single_screen_ui_enabled and not s.max_poll_observe_only)
+                    and (s.video_public_access if android else
+                         s.max_single_screen_ui_enabled and not s.max_poll_observe_only))
 
     def sales_allowed(self, actor):
         s = self.settings
+        if self.production and str(actor).startswith("android:"):
+            return self.live_access(android=True)
         return bool(actor and (self.live_access() and (s.video_public_access or actor in s.video_allowed_user_ids)
                               if self.production else s.video_enabled))
 
     @staticmethod
     def _buyer(connection, user_id):
-        row = connection.execute("SELECT platform_user_id FROM users WHERE id=? AND platform='max'",
+        row = connection.execute("""SELECT platform_user_id FROM users WHERE id=?
+                                 AND (platform='max' OR (platform='android' AND platform_user_id LIKE 'android:%'))""",
                                  (user_id,)).fetchone()
         return row[0] if row else None
 
@@ -259,7 +263,7 @@ class VideoOrders:
     def create(self, user_id, kind, prompt, source_key, *, agreed_at,
                profile=DEFAULT_PROFILE, audio_mode="natural", voice_text="", transfer_consent=None):
         if (not self.settings.video_enabled or not agreed_at or kind not in KINDS
-                or (self.production and (not self.live_access() or transfer_consent is None))
+                or (self.production and transfer_consent is None)
                 or not prompt.strip() or len(prompt) > 400
                 or profile not in PROFILE_CHOICES.get(kind, (DEFAULT_PROFILE,))):
             raise ValueError("Invalid video checkout")
@@ -465,16 +469,18 @@ class VideoOrders:
                     self._alert(con, invoice, code, now)
         return 200, f"OK{invoice}"
 
-    def recover(self):
+    def recover(self, *, channel="max"):
         with self.db.transaction() as con:
             interrupted = con.execute(f"""SELECT id,paid_invoice_id,state FROM video_jobs j
-                                          WHERE {self._scope} AND state IN ('running','sending')""").fetchall()
+                                          WHERE {self._scope} AND state IN ('running','sending')
+                                          AND user_id IN (SELECT id FROM users WHERE platform=?)""",
+                                        (channel,)).fetchall()
             for row in interrupted:
                 target = "review" if row["state"] == "running" else "delivery_review"
                 con.execute("UPDATE video_jobs SET state=?,reason='interrupted' WHERE id=?", (target, row["id"]))
                 self._alert(con, row["paid_invoice_id"], "interrupted_" + row["state"], self.clock().isoformat())
 
-    def claim(self):
+    def claim(self, *, channel="max"):
         day = self.clock().date().isoformat()
         limit = self._daily_budget_micros
         if not (self.settings.video_provider_enabled and limit != 0 and self.provider_configured()
@@ -486,7 +492,9 @@ class VideoOrders:
             if unresolved:
                 return None
             job = con.execute(f"""SELECT j.* FROM video_jobs j WHERE {self._scope} AND state='queued'
-                                  AND paid_at IS NOT NULL AND start_day IS NULL ORDER BY paid_at,id LIMIT 1""").fetchone()
+                                  AND user_id IN (SELECT id FROM users WHERE platform=?)
+                                  AND paid_at IS NOT NULL AND start_day IS NULL ORDER BY paid_at,id LIMIT 1""",
+                              (channel,)).fetchone()
             if job:
                 code = ("fulfillment_timeout" if self.clock() >= datetime.fromisoformat(job["paid_at"]) + FULFILLMENT_LIMIT
                         else "transfer_blocked" if not self.transfer_allowed(job, connection=con) else None)
@@ -506,11 +514,11 @@ class VideoOrders:
                                WHERE id=?""", (day, reserve, wait_ms, job["id"]))
             return job
 
-    def generate_one(self, adapter, *, exporter=None):
+    def generate_one(self, adapter, *, exporter=None, channel="max"):
         if exporter is None and not export_available():
             return
         exporter = exporter or export_video
-        job = self.claim()
+        job = self.claim(channel=channel)
         if job is None:
             return
         key = job["id"]
@@ -611,6 +619,7 @@ class VideoOrders:
                                  JOIN video_checkouts c ON c.invoice_id=a.invoice_id
                                  JOIN video_jobs j ON j.id=c.job_id JOIN users u ON u.id=j.user_id
                                  WHERE {self._scope} AND a.attempted_at IS NULL
+                                 AND (u.platform='max' OR a.code NOT IN ('buyer_paid','buyer_review'))
                                  AND a.code {audience} ('buyer_paid','buyer_review')
                                  AND (? IS NULL OR u.platform_user_id<>?)
                                  AND (a.code <> 'buyer_paid' OR j.state <> 'refunded')

@@ -3307,6 +3307,10 @@ class MaxApplication:
 
     def on_result_paid(self, order_id: str) -> bool:
         """Only replace the exact checkout. Never wait for an in-flight edit."""
+        with self.database.read() as connection:
+            if connection.execute("""SELECT 1 FROM payment_orders o JOIN users u ON u.id=o.user_id
+                                     WHERE o.id=? AND u.platform='android'""", (order_id,)).fetchone():
+                return False
         if not self.settings.max_single_screen_ui_enabled:
             return self.notify_continuation_pack_paid(order_id)
         with self.database.read() as connection:

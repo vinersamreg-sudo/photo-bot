@@ -1,0 +1,27 @@
+[Unit]
+Description=Ravuna Android API
+After=network-online.target
+
+[Service]
+User=photoapp
+Group=photoapp
+WorkingDirectory=/opt/photo-bot
+EnvironmentFile=/etc/ravuna-android-closed.env
+ExecStart=/opt/photo-bot/venv/bin/python -B -m app.android_closed
+IPAddressDeny=any
+IPAddressAllow=localhost
+RestrictAddressFamilies=AF_UNIX AF_INET
+MemoryMax=768M
+CPUQuota=100%
+InaccessiblePaths=/opt/photo-bot/.env /opt/photo-bot/data/users /opt/photo-bot/data/photo_bot.sqlite3 -/opt/photo-bot/data/video-live-pilot
+Restart=on-failure
+RestartSec=10
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/photo-bot/data/android-closed
+
+[Install]
+WantedBy=multi-user.target
