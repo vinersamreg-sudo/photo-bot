@@ -1,4 +1,10 @@
-# Ravuna RU cutover runbook — prepared, not deployed
+# Ravuna RU cutover runbook — historical preparation
+
+The production cutover has already occurred. This document preserves the
+pre-cutover staging procedure and risk gates; it is not a live runbook and
+does not authorize replaying steps, reviving the legacy writer, or switching
+traffic. See [Production](PRODUCTION.md) and [Operations](OPERATIONS.md) for
+the current active topology and recovery procedures.
 
 Use an independent Ravuna VPS, not TripDay. Initial size: 2 vCPU / 4 GB /
 100 GB NVMe and stable Russian public IPv4. No infrastructure purchase, route

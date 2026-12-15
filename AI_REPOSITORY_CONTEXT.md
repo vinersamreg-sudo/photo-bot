@@ -7,18 +7,17 @@ reports live in `docs/archive/`.
 ## System
 
 Ravuna is a MAX-based AI photo editor. A user sends a photo and instruction,
-receives a watermarked preview, can correct/repeat the work, and can buy either
-the 49 ₽ access package containing two edits and one unwatermarked original,
-the 490 ₽ option with 22 edits and 11 originals, or the one-time 1990 ₽ package
-containing 100 edits and 50 originals. The 490 ₽ code is prepared, not a claim
-of production activation.
+receives a watermarked preview and can correct or repeat the work. The one-time
+packages provide edits and unwatermarked originals: 49 ₽ (2 and 1), 490 ₽
+(22 and 11) and 1990 ₽ (100 and 50). See [Production](docs/current/PRODUCTION.md)
+for the latest verified package availability.
 
 ```text
 MAX user
   -> MAX Bot API polling
   -> app/max_application.py
   -> SQLite + private filesystem storage
-  -> configured image-provider router (Gemini by repository default)
+  -> configured image-provider router (see Production for the active route)
   -> original + server-side watermarked preview
   -> MAX delivery
 
@@ -58,12 +57,12 @@ Robokassa
 
 ## Production topology
 
-- `/opt/photo-bot`, user `photoapp`, Python 3.12.
-- One `photo-bot.service` systemd runtime.
-- `/opt/photo-bot/.env` (mode 600), `data/`, `logs/`, `temp/`.
-- SQLite plus private filesystem storage.
-- `https://ravuna.ru` static site under `/opt/ravuna-site/current`.
-- Hetzner VPS, nginx HTTPS, GitHub Actions deployment.
+- VDSina runs the one production MAX polling service and stores SQLite and
+  private media. The owner admin journal is VDSina-only, on loopback via SSH.
+- Hetzner handles AI gateway and legacy payment forwarding, not customer-state
+  writes or admin reads. The existing public ResultURL remains unchanged.
+- The production recovery store is REG.Облако. See [Production](docs/current/PRODUCTION.md)
+  and [Operations](docs/current/OPERATIONS.md) for role and recovery boundaries.
 
 ## Non-negotiable invariants
 
